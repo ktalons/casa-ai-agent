@@ -206,3 +206,5 @@ showed, and recommends a liveness check only when the collector or agent counts 
 With a checkout-path install, `git pull` in the CASA checkout is the update. With a GitHub
 install: `claude plugin update casa@casa`. After either, run the lab's smoke test (step 4)
 once before relying on it.
+
+[Back to the documentation index](README.md)

@@ -1,5 +1,7 @@
 # Security
 
+The CASA security model, what is never committed, and how to report a vulnerability.
+
 ## Model
 
 CASA is a Claude Code plugin that reasons over SOC telemetry. Three things follow:
@@ -35,3 +37,5 @@ fixtures only. CI runs gitleaks over full history.
 
 Open a private security advisory on the GitHub repository, or contact the maintainer
 directly. Please do not open a public issue for a vulnerability.
+
+[Back to the documentation index](docs/README.md)

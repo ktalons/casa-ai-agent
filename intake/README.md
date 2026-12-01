@@ -1,6 +1,6 @@
-# Intake — the TalonSocLab seam
+# Intake: the TalonSocLab seam
 
-This directory is CASA's side of the `talonsoclab.soc-intake` contract: versions v1 and v2, both frozen, and v3, which CASA's own producer emits. [TalonSocLab](https://github.com/ktalons/talonsoclab) is the deterministic **data plane**: it collects, filters, and cites SOC telemetry, then emits a JSON intake artifact. CASA is the **reasoning plane** that consumes it. The contract between the two is this schema — not a shared API or key.
+This directory is CASA's side of the `talonsoclab.soc-intake` contract: versions v1 and v2, both frozen, and v3, which CASA's own producer emits. [TalonSocLab](https://github.com/ktalons/talonsoclab) is the deterministic **data plane**: it collects, filters, and cites SOC telemetry, then emits a JSON intake artifact. CASA is the **reasoning plane** that consumes it. The contract between the two is this schema, not a shared API or key.
 
 There is **no live dependency** here. These are files: schemas, hand-authored fixtures, a validator, and a producer whose live mode runs only when you point it at an indexer. They let CASA's workflows be written and evaluated against a stable data shape before the lab's pipeline is deployed.
 
@@ -29,9 +29,9 @@ Each `detections[]` entry:
 | `mitre` | string[] | MITRE ATT&CK technique IDs (`Txxxx[.yyy]`), possibly empty |
 | `timestamp` | string | Alert `@timestamp` |
 
-**Provenance.** A live intake carries only alerts at `rule.level >= 12` within a 24h lookback, capped at 200, newest first. Level-12+ is a deliberately narrow slice — in Wazuh, alerts, archives, and raw events are separate channels, so a downstream consumer sees only what scored high enough to alert.
+**Provenance.** A live intake carries only alerts at `rule.level >= 12` within a 24h lookback, capped at 200, newest first. Level-12+ is a deliberately narrow slice. In Wazuh, alerts, archives, and raw events are separate channels, so a downstream consumer sees only what scored high enough to alert.
 
-**v1 is frozen.** Any field addition, removal, or rename is a `v2` schema with its own fixtures — never a silent change to v1. `Validate.ts` rejects unexpected fields for exactly this reason.
+**v1 is frozen.** Any field addition, removal, or rename is a `v2` schema with its own fixtures, never a silent change to v1. `Validate.ts` rejects unexpected fields for exactly this reason.
 
 ## The `soc-intake/v2` artifact
 
@@ -111,7 +111,7 @@ rule with `manifest.json` naming the expected error; `Validate.test.ts` runs the
 
 ```text
 intake/
-├── schema/soc-intake.v1.schema.json   JSON Schema (draft-07) — the human/tooling contract
+├── schema/soc-intake.v1.schema.json   JSON Schema (draft-07), the human/tooling contract
 ├── schema/soc-intake.v2.schema.json   v2: window, filter, pipeline, correlation fields, structured recon delta
 ├── schema/soc-intake.v3.schema.json   v3: engines, ports, subject/target users, Sysmon and Suricata fields, counts
 ├── lib/schema.ts, lib/semantic.ts     the two validation passes (zero dependencies)
@@ -160,3 +160,5 @@ The fixtures double as an eval set. For each: feed the intake to CASA, run `/cas
 ## Not in scope
 
 Any TalonSocLab code, and any change to a lab. The producer's live mode is the one network path here: HTTPS to an indexer you name, with certificate verification always on and the password read from the environment or a file.
+
+[Back to the documentation index](../docs/README.md)
