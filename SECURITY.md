@@ -1,6 +1,7 @@
 # Security
 
-The CASA security model, what is never committed, and how to report a vulnerability.
+This page covers the security model of CASA (Cybersecurity Analysis Support Agent), what stays
+out of the repository, and how to report a vulnerability.
 
 [![Report a vulnerability](https://img.shields.io/badge/security-report_a_vulnerability-d73a49?logo=github)](https://github.com/ktalons/casa-ai-agent/security/advisories/new)
 
