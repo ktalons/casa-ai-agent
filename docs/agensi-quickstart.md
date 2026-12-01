@@ -58,7 +58,7 @@ the rule matches a fixture.
 <details>
 <summary>Copy the fictional Sigma rule and Sysmon config</summary>
 
-**rule.yml**
+Save this as `rule.yml`:
 
 ```yaml
 title: Fictional Support Utility Creates a Check File
@@ -77,7 +77,7 @@ detection:
 level: medium
 ```
 
-**sysmonconfig.xml**
+Save this as `sysmonconfig.xml`:
 
 ```xml
 <Sysmon schemaversion="4.90">
