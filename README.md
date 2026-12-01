@@ -4,6 +4,7 @@
 [![License: MIT][license-badge]][license]
 [![NIST CSF][csf-badge]][csf]
 [![MITRE ATT&CK][attack-badge]][attack]
+[![Report a vulnerability][report-badge]][report]
 
 **CASA, the Cybersecurity Analysis Support Agent, is a Claude Code plugin that turns one intake JSON file of SOC alerts into one analyst brief.**
 
@@ -130,7 +131,8 @@ and the safeguards that keep the set unseen are in [docs/EVALUATION.md](docs/EVA
 
 Setup and commit rules live in the account defaults at [ktalons/.github](https://github.com/ktalons/.github),
 and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) lists the checks to run. Report a vulnerability
-privately as described in [SECURITY.md](SECURITY.md).
+privately through the [advisory form][report], never in a public issue;
+[SECURITY.md](SECURITY.md) covers the security model and what to include.
 
 ## Follow along
 
@@ -153,3 +155,5 @@ and is preserved at tag `v4.0.0-pai-legacy`.
 [csf-badge]: https://img.shields.io/badge/NIST-CSF%202.0-blue
 [attack]: https://attack.mitre.org/
 [attack-badge]: https://img.shields.io/badge/MITRE-ATT%26CK-red
+[report-badge]: https://img.shields.io/badge/security-report_a_vulnerability-d73a49?logo=github
+[report]: https://github.com/ktalons/casa-ai-agent/security/advisories/new
