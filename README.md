@@ -1,4 +1,4 @@
-# CASA
+![CASA: SOC reasoning plane, a Claude Code plugin](assets/casa-banner.png)
 
 [![ci][ci-badge]][ci]
 [![License: MIT][license-badge]][license]
@@ -134,10 +134,10 @@ privately as described in [SECURITY.md](SECURITY.md).
 
 ## Follow along
 
-Project page: <https://ktalons.github.io/projects/casa/><br>
-Blog posts: <https://ktalons.github.io/blog/><br>
-Main site: <https://ktalons.github.io/><br>
-LinkedIn: <https://www.linkedin.com/in/ta1ons/>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Project page: <https://ktalons.github.io/projects/casa/><br>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Blog posts: <https://ktalons.github.io/blog/><br>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Main site: <https://ktalons.github.io/><br>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> LinkedIn: <https://www.linkedin.com/in/ta1ons/>
 
 ## License
 
