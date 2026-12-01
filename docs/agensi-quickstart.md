@@ -1,5 +1,7 @@
 # Start with CASA Free or CASA Pro
 
+How to start with the CASA Free and CASA Pro skill packs on Agensi, with a synthetic alert to try.
+
 | You have | Start here | You get |
 | --- | --- | --- |
 | A security alert to investigate | [CASA Free: SOC Triage Pack](https://www.agensi.io/skills/casa-free-soc-triage-pack) | A short analyst brief with citations, confidence, and a next evidence request |
@@ -96,3 +98,5 @@ You can start with pasted inputs. Supply the Wazuh version, relevant Sysmon
 config, decoded event, or scratch transcript as available. Your engineer
 runs any scratch tests and confirms the real Event 11, rule match, and rollout
 evidence on the pilot. When an alert exists, hand its excerpt to CASA Free.
+
+[Back to the documentation index](README.md)
