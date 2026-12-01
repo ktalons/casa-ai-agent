@@ -2,6 +2,8 @@
 
 The CASA security model, what is never committed, and how to report a vulnerability.
 
+[![Report a vulnerability](https://img.shields.io/badge/security-report_a_vulnerability-d73a49?logo=github)](https://github.com/ktalons/casa-ai-agent/security/advisories/new)
+
 ## Model
 
 CASA is a Claude Code plugin that reasons over SOC telemetry. Three things follow:
@@ -35,7 +37,7 @@ fixtures only. CI runs gitleaks over full history.
 
 ## Reporting
 
-Open a private security advisory on the GitHub repository, or contact the maintainer
-directly. Please do not open a public issue for a vulnerability.
+Use the **Report a vulnerability** button at the top of this page. It opens a private advisory
+only the maintainer can see. Please do not open a public issue for a vulnerability.
 
 [Back to the documentation index](docs/README.md)
