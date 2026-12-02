@@ -17,13 +17,15 @@ is loaded; they are not project-scope components. The SOC non-negotiables live i
     every write into the repo prompts and headless runs cannot write `briefs/`. Fine for a
     quick interactive check, wrong for evals. Do not combine the two: run
     `claude plugin disable casa` first.
-- CI validates the plugin with `bun run validate:plugin`, a wrapper for `claude plugin validate --strict .`.
+- Validate the plugin with `bun run validate:plugin`.
+  - CI runs the same check.
+  - The script wraps `claude plugin validate --strict .`.
 - Before pushing, run the three fast checks:
   - `bun run typecheck`
   - `bun test`
   - `bun run validate:fixtures`
-- Plugin components are namespaced: agents are `casa:log-analyst` etc., skills are
-  `/casa:investigate`, `/casa:evaluate`, `/casa:learn`.
+- Plugin components are namespaced: each agent is `casa:<agent-name>` (for example
+  `casa:log-analyst`), and the skills are `/casa:investigate`, `/casa:evaluate` and `/casa:learn`.
 - Eval loop: `bun run eval:full` (investigate then evaluate on every fixture, headless, needs
   the plugin linked and the workspace trusted); `bun evals/Grade.ts` alone for the deterministic
   half; real briefs worth keeping go to `evals/samples/<fixture>.runN.brief.md`.
