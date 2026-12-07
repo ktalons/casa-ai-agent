@@ -717,7 +717,8 @@ describe("redaction parity with the lab", () => {
 // *--- Redaction Depth ---*
 
 /** Percent-escapes every byte, including ASCII that encodeURIComponent would leave alone. */
-const percent = (s: string): string => Array.from(Buffer.from(s), (byte) => `%${byte.toString(16).padStart(2, "0")}`).join("");
+const percentBytes = (bytes: Uint8Array): string => Array.from(bytes, (byte) => `%${byte.toString(16).padStart(2, "0")}`).join("");
+const percent = (s: string): string => percentBytes(Buffer.from(s));
 const base64 = (s: string): string => Buffer.from(s).toString("base64");
 const wrapMime = (s: string): string => (s.match(/.{1,76}/g) ?? []).join("\r\n");
 // Separate and joined runs reach nested base64 at several offsets.
@@ -768,6 +769,10 @@ describe("redaction depth", () => {
     ["base64 of base64", v4, base64(base64(v4))],
     ["percent of base64 of percent", v6, percent(base64(percent(v6)))],
     ["base64 of percent of wrapped base64", sid, base64(percent((base64(sid).match(/.{1,17}/g) ?? []).join("\n")))],
+    ["percent-encoded UTF-16LE", v4, percentBytes(Buffer.from(`peer ${v4}`, "utf16le"))],
+    ["percent-encoded UTF-16BE at the second byte", v6, percentBytes(Buffer.concat([Buffer.of(1), bigEndian(`peer ${v6}`)]))],
+    ["UTF-16LE with only its zero bytes percent-encoded", v4, Array.from(v4, (c) => `${c}%00`).join("")],
+    ["percent-encoded UTF-16LE inside base64", sid, base64(percentBytes(Buffer.from(sid, "utf16le")))],
   ];
   test.each(cases)("redact depth: refuses %s", async (_name, value, encoded) => {
     const { r, out } = await redactOne(`payload: ${encoded}`);

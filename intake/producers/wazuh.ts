@@ -700,6 +700,19 @@ function* base64Runs(s: string, changed?: Span[]): Generator<string> {
   }
 }
 
+/** Turns a string with percent runs into bytes: literal text as UTF-8, each run as its raw bytes. */
+function percentBytes(s: string): Buffer {
+  const parts: Buffer[] = [];
+  let last = 0;
+  for (const match of s.matchAll(PERCENT_RUN)) {
+    const index = match.index ?? 0;
+    parts.push(Buffer.from(s.slice(last, index), "utf8"), Buffer.from(match[0].replaceAll("%", ""), "hex"));
+    last = index + match[0].length;
+  }
+  parts.push(Buffer.from(s.slice(last), "utf8"));
+  return Buffer.concat(parts);
+}
+
 /** Reads each text representation at both UTF-16 byte alignments. */
 function* decodings(bytes: Buffer): Generator<string> {
   yield bytes.toString("utf8");
@@ -752,6 +765,20 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
       });
       const problem = visit(decoded, depth + 1, spans);
       if (problem) return problem;
+
+      // SECURITY: read the percent-decoded bytes as UTF-16 too, so wide text cannot pass as bytes.
+      if ((remaining -= s.length) < 0) return workLimit;
+      const bytes = percentBytes(s);
+      let first = true;
+      for (const view of decodings(bytes)) {
+        if (first) {
+          first = false; // The UTF-8 view was visited above with its spans.
+          continue;
+        }
+        if (!view) continue;
+        const wide = visit(view, depth + 1);
+        if (wide) return wide;
+      }
     }
 
     const seen = new Set<string>();
