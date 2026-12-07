@@ -3,6 +3,18 @@
 All notable changes to CASA. The format follows Keep a Changelog; versions follow semver.
 Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
 
+## Unreleased
+
+### Changed
+
+- The standards now say what a truncated input hides: when the activity started, how far it
+  reached beyond the detections shown, and whether anything outside them succeeded are unknown,
+  and each conclusion covers the included detections only. This closes the `auth-failure-flood.v3`
+  rubric miss.
+- Scores on these prompts, one run per variant on 2026-12-06: held-out 36/36 machine and 28/30
+  rubric, authoring 135/135 and 98/99. Both lost held-out points are on `empty-window.v3`, which
+  scored 8/8 on three reruns of this tree and on three runs of the tree before it.
+
 ## 5.2.0 (2026-11-22)
 
 ### Added

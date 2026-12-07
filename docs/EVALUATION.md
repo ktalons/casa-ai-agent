@@ -15,11 +15,12 @@ brief is graded two ways.
 
 | Set | Variants | Machine | Rubric |
 |---|---|---|---|
-| Held-out | 4 | 36/36 | 30/30 |
+| Held-out | 4 | 36/36 | 28/30 |
 | Authoring | 15 | 135/135 | 98/99 |
 
-Run on 2026-11-22 on the tree committed as `09cd139`. One run per variant. Opus on the main thread, Sonnet
-for the specialists.
+Run on 2026-12-06 on the tree committed as `f15e8cc`. One run per variant. Opus on the main thread, Sonnet
+for the specialists. Both lost held-out points are on `empty-window.v3`, which scored 8/8 on three
+reruns of this tree and on three runs of the tree before it (`3a1ac68`).
 
 ## How the held-out set stays unseen
 

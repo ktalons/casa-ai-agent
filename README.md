@@ -75,13 +75,15 @@ bun intake/Validate.ts intake.json
 
 | Set | Variants | Machine | Rubric |
 |---|---|---|---|
-| Held-out | 4 | 36/36 | 30/30 |
+| Held-out | 4 | 36/36 | 28/30 |
 | Authoring | 15 | 135/135 | 98/99 |
 
-Run on 2026-11-22 on the tree committed as `09cd139`. One run per variant. Opus on the main
+Run on 2026-12-06 on the tree committed as `f15e8cc`. One run per variant. Opus on the main
 thread, Sonnet for the specialists. The held-out number is the one that matters, because prompt
 text is tuned against the authoring set only. The held-out set is four fixtures, every fixture is
-synthetic and written by one author, and the lost held-out point has not been tuned on. Grading
+synthetic and written by one author, and the two lost held-out points have not been tuned on.
+Both are on `empty-window.v3`, which scored full marks on three reruns of this tree and on three
+runs of the tree before it. Grading
 and the safeguards that keep the set unseen are in [docs/EVALUATION.md](docs/EVALUATION.md).
 
 ## What CASA does not do
