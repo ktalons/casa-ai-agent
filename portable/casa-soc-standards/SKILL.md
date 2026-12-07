@@ -41,8 +41,10 @@ absence: say what you could not see and what would show it. When the input is em
 plainly and stop; never manufacture a finding. When the input says it was truncated, its
 earliest and latest detections are the edges of what was collected, never the start or end of
 the activity: write that it was first seen in the window at a time, never that it began then.
-Never write example telemetry to illustrate a point; use placeholders such as `<host>` and
-`<rule_id>`.
+Say what the cut hides: when the activity started, how far it reached beyond the detections
+shown, and whether anything outside them succeeded are unknown, and each conclusion covers the
+included detections only. Never write example telemetry to illustrate a point; use placeholders
+such as `<host>` and `<rule_id>`.
 
 ## 4. Reasoning trace
 
