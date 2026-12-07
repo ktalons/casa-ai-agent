@@ -138,9 +138,9 @@ privately through the [advisory form][report], never in a public issue;
 
 ## Follow along
 
-<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Project page: <https://ktalons.github.io/projects/casa/><br>
-<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Blog posts: <https://ktalons.github.io/blog/><br>
-<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Main site: <https://ktalons.github.io/><br>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Project page: <https://talons.blog/projects/casa/><br>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Blog posts: <https://talons.blog/blog/><br>
+<img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> Main site: <https://talons.blog/><br>
 <img src="assets/icon/casa-open-loop-64.png" width="20" align="top" alt=""> LinkedIn: <https://www.linkedin.com/in/ta1ons/>
 
 ## License
