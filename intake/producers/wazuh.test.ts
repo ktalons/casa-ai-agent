@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateIntake } from "../Validate.ts";
-import { type Deps, type FetchFn, type FetchInit, main } from "./wazuh.ts";
+import { type Deps, type FetchFn, type FetchInit, main, redactIntake } from "./wazuh.ts";
 
 // *--- Configuration ---*
 
@@ -644,13 +644,14 @@ describe("review findings, round 2", () => {
 // *--- Redaction Parity With The Lab ---*
 
 /** Replays one sample record whose description is `desc`, under --redact. */
-async function redactOne(desc: string, extra: string[] = []): Promise<{ r: Ran; out: string; desc: string | null }> {
+async function redactOne(desc: string, extra: string[] = [], data?: object, deps?: Partial<Deps>): Promise<{ r: Ran; out: string; desc: string | null }> {
   const file = join(dir, `one-${Math.random().toString(36).slice(2)}.jsonl`);
   const out = join(dir, `${Math.random().toString(36).slice(2)}.out.json`);
   const hit = structuredClone(sampleHits[0]);
   hit._source.rule.description = desc;
+  if (data !== undefined) hit._source.data = data;
   writeFileSync(file, `${JSON.stringify(hit)}\n`);
-  const r = await run(["--replay", file, "--redact", "--out", out, ...extra]);
+  const r = await run(["--replay", file, "--redact", "--out", out, ...extra], deps);
   return { r, out, desc: existsSync(out) ? JSON.parse(readFileSync(out, "utf8")).detections[0].description : null };
 }
 
@@ -710,5 +711,345 @@ describe("redaction parity with the lab", () => {
     const ok = await redactOne(`ran -enc ${harmless} on host`);
     expect(ok.r.code).toBe(0);
     expect(ok.desc).toContain(harmless);
+  });
+});
+
+// *--- Redaction Depth ---*
+
+/** Percent-escapes every byte, including ASCII that encodeURIComponent would leave alone. */
+const percent = (s: string): string => Array.from(Buffer.from(s), (byte) => `%${byte.toString(16).padStart(2, "0")}`).join("");
+const base64 = (s: string): string => Buffer.from(s).toString("base64");
+const wrapMime = (s: string): string => (s.match(/.{1,76}/g) ?? []).join("\r\n");
+// Separate and joined runs reach nested base64 at several offsets.
+const AMPLIFIED_BASE64 = `${"V".repeat(2_047)} ${"V".repeat(2_048)}`;
+
+/** Applies base64 repeatedly to build fixtures at a specific encoding depth. */
+function base64Layers(s: string, layers: number): string {
+  for (let i = 0; i < layers; i++) s = base64(s);
+  return s;
+}
+
+/** Builds script-like prose across the sizes used in the MIME and command probe. */
+function commandProse(size: number, seed: number): string {
+  const words = ["Invoke-Expression", "DownloadString", "System.Net.WebClient", "Start-Process", "ExecutionPolicy", "Bypass", "WindowStyle", "Hidden", "New-Object", "FromBase64String", "the", "and", "for", "http://files.example.org/update/installer.ps1", "Get-ChildItem", "Administrator"];
+  let s = "";
+  while (s.length < size) s += `${words[(seed + s.length) % words.length]} `;
+  return s;
+}
+
+/** Wraps a payload in the UTF-16LE command format recorded for PowerShell -enc. */
+function nestedCommand(payload: Uint8Array): string {
+  const command = `[Convert]::FromBase64String('${Buffer.from(payload).toString("base64")}')`;
+  return `powershell.exe -enc ${Buffer.from(command, "utf16le").toString("base64")}`;
+}
+const bigEndian = (s: string): Buffer => Buffer.from(s, "utf16le").swap16();
+const PROCESS_GUID = "{789abcde-0001-6650-1c00-000000001d00}";
+const PARENT_GUID = "{fedcba98-0002-6650-0a00-000000001a00}";
+const GUID_DATA = {
+  win: {
+    system: { channel: "Microsoft-Windows-Sysmon/Operational", eventID: "1" },
+    eventdata: { image: "C:\\Windows\\System32\\cmd.exe", processGuid: PROCESS_GUID, parentProcessGuid: PARENT_GUID },
+  },
+};
+
+describe("redaction depth", () => {
+  const sid = "S-1-5-21-1111111111-2222222222-3333333333-500";
+  const v4 = "10.0.0.1";
+  const v6 = "fd00::";
+  const cases = [
+    ["percent-encoded IPv4", v4, percent(v4)],
+    ["percent-encoded SID", sid, percent(sid)],
+    ["12-character base64 IPv4", v4, base64(v4)],
+    ["8-character base64 IPv6", v6, base64(v6)],
+    ["base64 split by spaces, tabs and newlines", v4, base64(`peer ${v4}`).replace(/(.{5})(.{4})/, "$1 \t$2\r\n")],
+    ["76-column base64 block", v4, wrapMime(base64(`${"x".repeat(54)} ${v4} ${"x".repeat(60)}`))],
+    ["UTF-16BE at the first byte", v4, bigEndian(`peer ${v4}`).toString("base64")],
+    ["UTF-16BE at the second byte", v6, Buffer.concat([Buffer.of(1), bigEndian(`peer ${v6}`)]).toString("base64")],
+    ["base64 of base64", v4, base64(base64(v4))],
+    ["percent of base64 of percent", v6, percent(base64(percent(v6)))],
+    ["base64 of percent of wrapped base64", sid, base64(percent((base64(sid).match(/.{1,17}/g) ?? []).join("\n")))],
+  ];
+  test.each(cases)("redact depth: refuses %s", async (_name, value, encoded) => {
+    const { r, out } = await redactOne(`payload: ${encoded}`);
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("detections[0].description");
+    expect(r.err).not.toContain(value);
+    expect(r.err).not.toContain(encoded);
+  });
+
+  test.each([
+    ["process GUID in percent-encoding", PROCESS_GUID, percent(PROCESS_GUID)],
+    ["parent GUID in nested wrapped UTF-16BE base64", PARENT_GUID, (base64(bigEndian(PARENT_GUID).toString("base64")).match(/.{1,29}/g) ?? []).join(" \n")],
+  ])("redact encoded guid: refuses %s", async (_name, guid, encoded) => {
+    const { r, out } = await redactOne(`copied: ${encoded}`, [], GUID_DATA);
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("detections[0].description");
+    expect(r.err).not.toContain(guid.slice(1, 9));
+    expect(r.err).not.toContain(encoded);
+  });
+
+  test("redact guid shape: zeroes whole learned tokens and refuses encoded copies", async () => {
+    const filename = "789abcde-corp01.log";
+    const cases = [
+      [PROCESS_GUID, "{00000000-0001-6650-1c00-000000001d00}"],
+      ["{789abcde-00", "{00000000-00"],
+      ["789abcde-", "00000000-"],
+      [filename, "00000000-corp01.log"],
+      ["id 789abcde end", "id 00000000 end"],
+      ["id FEDCBA98 end", "id 00000000 end"],
+      ["0123abcd-corp01.log", "0123abcd-corp01.log"],
+      ["x789abcde", "x789abcde"],
+      ["789abcde1", "789abcde1"],
+    ];
+    for (const [input, expected] of cases) {
+      const { desc } = await redactOne(input, [], GUID_DATA);
+      expect(desc).toBe(expected);
+    }
+    for (const input of [filename, "789abcde"]) {
+      const encoded = base64(input);
+      const { r, out } = await redactOne(encoded, [], GUID_DATA);
+      expect(r.code).toBe(1);
+      expect(existsSync(out)).toBe(false);
+      expect(r.out).toBe("");
+      expect(r.err).toContain("detections[0].description: a Sysmon GUID first field inside encoded text");
+      expect(r.err).not.toContain("789abcde");
+      expect(r.err).not.toContain(encoded);
+    }
+  });
+
+  test("redact dotted tail: leaves global IPv6 and still aliases mapped and NAT64 tails", async () => {
+    const global = "2001:db8:ffff:fd00:0:0:10.1.2.3";
+    const { r, desc } = await redactOne(`[${global}] ::ffff:10.1.2.3 64:ff9b::10.1.2.3 ::ffff:a01:203 64:ff9b::a01:203 ${base64(global)}`);
+    expect(r.code).toBe(0);
+    expect(desc).toBe(`[${global}] ::ffff:192.0.2.1 64:ff9b::192.0.2.1 ::ffff:c000:201 64:ff9b::c000:201 ${base64(global)}`);
+  });
+
+  test("redact order: assigns IPv4 and IPv6 aliases by first sight across forms", async () => {
+    const fd = (0xfd12n << 112n) | 5n;
+    const { r, desc } = await redactOne(`::ffff:a01:203 64:ff9b::c0a8:105 10.9.9.9 8.7.6.10.in-addr.arpa ${nibbleName(fd)} fe80::1 fd12::5 10.1.2.3`);
+    expect(r.code).toBe(0);
+    expect(desc).toBe(`::ffff:c000:201 64:ff9b::c000:202 192.0.2.3 4.2.0.192.in-addr.arpa ${nibbleName(DOC6 + 1n)} 2001:db8::2 2001:db8::1 192.0.2.1`);
+  });
+
+  test.each([
+    ["four base64 layers", base64Layers(v4, 4)],
+    ["percent of base64 of percent of base64", percent(base64(percent(base64(v4))))],
+    ["base64 of percent of base64 of percent", base64(percent(base64(percent(v4))))],
+  ])("redact bounds: refuses a private value under %s", async (_name, encoded) => {
+    const { r, out } = await redactOne(encoded);
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("detections[0].description: a private IPv4 address inside encoded text");
+    expect(r.err).not.toContain(v4);
+    expect(r.err).not.toContain(encoded);
+  });
+
+  test("redact bounds: refuses an oversized base64 run at its field path", async () => {
+    const encoded = "ICAg".repeat(2 ** 19 + 1);
+    const { r, out } = await redactOne(encoded);
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.err).toContain("detections[0].description: a base64 run exceeds the size limit");
+  });
+
+  test.each([
+    ["three base64 layers over Expression", base64Layers("run the Expression now", 3)],
+    ["three base64 layers over a URL with %20", base64Layers("get a.example/my%20doc.txt", 3)],
+    ["four base64 layers over plain text", base64Layers("hello world", 4)],
+    ["five base64 layers over plain text", base64Layers("hello world", 5)],
+  ])("redact bounds: keeps %s", async (_name, encoded) => {
+    const { r, desc } = await redactOne(encoded);
+    expect(r.code).toBe(0);
+    expect(desc).toBe(encoded);
+  });
+
+  test("redact bounds: keeps MIME-wrapped base64 of base64 prose across the probe sizes", () => {
+    const detections = Array.from({ length: 120 }, (_, i) => ({ description: wrapMime(base64(wrapMime(base64(commandProse(300 + i * 30, i))))) }));
+    expect(redactIntake({ detections }, [])).toEqual({ detections });
+  });
+
+  const command = (s: string): string => `powershell.exe -enc ${Buffer.from(s, "utf16le").toString("base64")}`;
+  test.each([
+    ["an encoded command holding wrapped inner base64 text", command(`$b = @'\n${wrapMime(base64(commandProse(1_100, 20)))}\n'@; Write-Output ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)))`)],
+    ["a percent-encoded command holding inner base64 text", encodeURIComponent(command(`Write-Output '${base64(commandProse(3_600, 10))}'`))],
+  ])("redact bounds: keeps %s", async (_name, encoded) => {
+    const { r, desc } = await redactOne(encoded);
+    expect(r.code).toBe(0);
+    expect(desc).toBe(encoded);
+  });
+
+  const script = 'Get-Process | Select-Object -First 5\nWrite-Output "https://inventory.example.com/status"\n'.repeat(3);
+  const gzip = Bun.gzipSync(Uint8Array.from({ length: 256 }, (_, i) => i));
+  const payloads: [string, (tail: string) => Uint8Array][] = [
+    // A binary payload can carry a readable tail alongside the compressed bytes.
+    ["gzip bytes", (tail) => Buffer.concat([gzip, Buffer.from(tail)])],
+    ["UTF-8 script", (tail) => Buffer.from(script + tail, "utf8")],
+    ["UTF-16LE script", (tail) => Buffer.from(script + tail, "utf16le")],
+  ];
+  test.each(payloads)("redact bounds: keeps a nested command with %s", async (_kind, payload) => {
+    const encoded = nestedCommand(payload(""));
+    const { r, desc } = await redactOne(encoded);
+    expect(r.code).toBe(0);
+    expect(desc === encoded).toBe(true);
+  });
+
+  test.each(payloads)("redact bounds: refuses a nested private value alongside %s", async (_kind, payload) => {
+    for (const [secret, why] of [[v4, "a private IPv4 address"], [sid, "an account SID"]]) {
+      const encoded = nestedCommand(payload(` ${secret}`));
+      const { r, out } = await redactOne(encoded);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(`detections[0].description: ${why} inside encoded text`);
+      expect(r.err).not.toContain(secret);
+      expect(r.err).not.toContain(encoded);
+      expect(r.out).toBe("");
+      expect(existsSync(out)).toBe(false);
+    }
+  });
+
+  test("redact bounds: amplified work passes by default and refuses under a lowered ceiling", async () => {
+    const ok = await redactOne(AMPLIFIED_BASE64);
+    expect(ok.r.code).toBe(0);
+    expect(ok.desc).toBe(AMPLIFIED_BASE64);
+    const { r, out } = await redactOne(AMPLIFIED_BASE64, [], undefined, { decodeWorkLimit: 25_000 });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("detections[0].description: encoded text exceeds the decoding work limit");
+    expect(r.err).not.toContain(AMPLIFIED_BASE64);
+    expect(r.out).toBe("");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("redact bounds: keeps at least 4 MB of ordinary Sysmon process-create text", () => {
+    const line = [
+      String.raw`Sysmon process create: Image: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe;`,
+      String.raw`CommandLine: powershell.exe -NoProfile -File C:\ProgramData\Inventory\CollectProcessMetadata.ps1;`,
+      String.raw`ParentImage: C:\Automation\ScheduledTasks\InventoryService.exe; User: LAB\operator;`,
+      "Hashes: SHA1=d3486ae9136e7856bc42212385ea797094475802,MD5=efe260e4abc57a0551b9519fc5326ebc,",
+      "SHA256=2c33cce9fe7e36a5a288c591f5cb0e562f99f83166c3cb63056df00d3bb2ac77,IMPHASH=db958301942cc9000a16752b73cefc01",
+    ].join(" ");
+    const detections = Array.from({ length: 8_500 }, (_, i) => ({ description: `${line}; ProcessId: ${1000 + i}` }));
+    expect(detections.reduce((size, d) => size + Buffer.byteLength(d.description), 0)).toBeGreaterThanOrEqual(4_000_000);
+
+    const start = performance.now();
+    const out = redactIntake({ detections }, []).detections as typeof detections;
+    const elapsed = performance.now() - start;
+    expect(out).toHaveLength(detections.length);
+    expect(out.every((d, i) => d.description === detections[i].description)).toBe(true);
+    // The fixture took about 2.3 seconds locally. Allow headroom for slower CI jobs.
+    expect(elapsed).toBeLessThan(4_500);
+  });
+
+  test("redact bounds: keeps ordinary text and a 1 MiB base64 run", async () => {
+    const prose = "The collector recorded authentication failures before the administrator restarted the service.";
+    const hash = "0123456789abcdef".repeat(8);
+    const command = 'powershell.exe -NoProfile -Command Get-ChildItem "C:\\Windows\\System32\\config" | Select-Object -First 5';
+    const desc = `${prose} ${hash} ${command} ${"ICAg".repeat(2 ** 18)}`;
+    const start = performance.now();
+    const ok = await redactOne(desc);
+    const elapsed = performance.now() - start;
+    expect(ok.r.code).toBe(0);
+    expect(ok.desc === desc).toBe(true);
+    // Allow headroom for the replay and output checks on slower machines.
+    expect(elapsed).toBeLessThan(2_000);
+    const inBounds = percent(base64(percent(prose)));
+    const threeLayers = await redactOne(inBounds);
+    expect(threeLayers.r.code).toBe(0);
+    expect(threeLayers.desc).toBe(inBounds);
+  });
+});
+
+// *--- Encoded Credentials ---*
+
+describe("encoded indexer credentials", () => {
+  test.each([
+    ["percent-encoded password", percent(PW)],
+    ["UTF-8 base64 password", base64(PW)],
+    ["UTF-16LE base64 password", Buffer.from(PW, "utf16le").toString("base64")],
+    ["UTF-16BE base64 password", bigEndian(PW).toString("base64")],
+    ["whitespace-split Basic token", (BASIC.match(/.{1,9}/g) ?? []).join(" \t\n")],
+    ["nested encoded Basic token", base64(percent(base64(BASIC)))],
+  ])("encoded credential: refuses %s without printing it", async (_name, encoded) => {
+    const hits = structuredClone(served);
+    hits[0]._source.rule.description = `login with ${encoded}`;
+    const out = join(dir, `credential-${Math.random().toString(36).slice(2)}.json`);
+    const r = await run(["--out", out], { env: liveEnv, fetch: fakeOver(hits) });
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("holds the indexer credentials");
+    for (const value of [PW, BASIC, encoded]) expect(r.err).not.toContain(value);
+  });
+
+  test("live depth: writes four layers of plain text and refuses three layers of the password", async () => {
+    const hits = structuredClone(served);
+    const harmless = base64Layers("hello world", 4);
+    hits[0]._source.rule.description = harmless;
+    const ok = join(dir, "live-depth-ok.json");
+    const accepted = await run(["--out", ok], { env: liveEnv, fetch: fakeOver(hits) });
+    expect(accepted.code).toBe(0);
+    expect(readFileSync(ok, "utf8")).toContain(harmless);
+
+    const encoded = base64Layers(PW, 3);
+    hits[0]._source.rule.description = encoded;
+    const refused = join(dir, "live-depth-refused.json");
+    const blocked = await run(["--out", refused], { env: liveEnv, fetch: fakeOver(hits) });
+    expect(blocked.code).toBe(1);
+    expect(existsSync(refused)).toBe(false);
+    expect(blocked.out).toBe("");
+    expect(blocked.err).toContain("the intake holds the indexer credentials");
+    for (const value of [PW, BASIC, encoded]) expect(blocked.err).not.toContain(value);
+  });
+
+  test("redact bounds: the live credential check continues past oversized base64", async () => {
+    const hits = structuredClone(served);
+    const oversized = "ICAg".repeat(2 ** 19 + 1);
+    hits[0]._source.rule.description = oversized;
+    const out = join(dir, "live-oversized-ok.json");
+    const accepted = await run(["--out", out], { env: liveEnv, fetch: fakeOver(hits) });
+    expect(accepted.code).toBe(0);
+    expect(existsSync(out)).toBe(true);
+
+    hits[0]._source.rule.description = `${oversized}; ${base64(PW)}`;
+    const blocked = await run(["--stdout"], { env: liveEnv, fetch: fakeOver(hits) });
+    expect(blocked.code).toBe(1);
+    expect(blocked.out).toBe("");
+    expect(blocked.err).toContain("the intake holds the indexer credentials");
+    for (const value of [PW, BASIC, base64(PW)]) expect(blocked.err).not.toContain(value);
+  });
+
+  test("redact bounds: the live credential check shares the ceiling across alerts", async () => {
+    const hits = structuredClone(served.slice(0, 2));
+    expect(hits).toHaveLength(2);
+    for (const hit of hits) hit._source.rule.description = AMPLIFIED_BASE64;
+    // One amplified description costs about 690,000 units, leaving room for the alert fields.
+    const deps = { env: liveEnv, decodeWorkLimit: 1_000_000 };
+    for (const hit of hits) {
+      const accepted = await run(["--stdout"], { ...deps, fetch: fakeOver([hit]) });
+      expect(accepted.code).toBe(0);
+      expect(accepted.out).toContain(AMPLIFIED_BASE64);
+    }
+    const out = join(dir, "live-work-refused.json");
+    const blocked = await run(["--out", out], { ...deps, fetch: fakeOver(hits) });
+    expect(blocked.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(blocked.out).toBe("");
+    expect(blocked.err).toContain("encoded text exceeds the decoding work limit; nothing written");
+    expect(blocked.err).not.toContain(AMPLIFIED_BASE64);
+  });
+
+  test("encoded credential: a validation diagnostic suppresses a nested password spelling", async () => {
+    const encoded = percent(base64(PW));
+    const delta = join(dir, "encoded-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: encoded, status: "new" }] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: liveEnv });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).not.toContain(PW);
+    expect(r.err).not.toContain(base64(PW));
+    expect(r.err).not.toContain(encoded);
   });
 });

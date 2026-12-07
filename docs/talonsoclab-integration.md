@@ -112,16 +112,32 @@ always names the exact intake it was written from.
 
 `--redact` applies the lab's own mapping before anything is written: private IPv4 addresses
 become `192.0.2.n` and private IPv6 addresses `2001:db8::n` in order of first sight, account
-SIDs become `S-1-5-21-0-0-n`, the machine-derived first field of each Sysmon GUID becomes
-zeros, and each `--alias <host>=<alias>` is applied as a whole word. If anything private
-survives, the producer writes nothing and names the field.
+SIDs become `S-1-5-21-0-0-n`, and each `--alias <host>=<alias>` is applied as a whole word.
+The producer learns machine-derived first fields from typed Sysmon process and parent process
+GUIDs. It zeroes each learned value wherever it appears as an eight-hex-digit token bounded by
+the start or end of the string or by characters other than ASCII letters and digits. If anything
+private survives, the producer writes nothing and names the field.
 
-`--redact` is a second layer, not a guarantee; the first is an output root outside any public
-tree. It rewrites addresses written plainly, as reverse-lookup names and as IPv4-mapped forms,
-and refuses a base64 run of 16 or more characters that decodes to a private value. It does not
-decode percent-encoding, base64 shorter than 16 characters, nested or whitespace-wrapped
-encodings, or UTF-16BE, and it does not follow a Sysmon GUID into encoded text. Read an intake
-before it goes anywhere public. Pick an `<output-root>` outside any
+`--redact` supplements an output root outside any public tree. It rewrites plain addresses,
+reverse-lookup names, and private tails in IPv4-mapped and NAT64 addresses. The final check
+reads percent-encoding and base64 runs of at least eight
+characters, including runs split by spaces, tabs, or line breaks. It reads base64 text as
+UTF-8, UTF-16LE, and UTF-16BE. It refuses an encoded private address, unmapped account SID,
+or whole token matching a learned Sysmon GUID first field. The live credential check uses the same
+reader for the indexer password and Basic token. The reader decodes up to four layers and
+checks the fourth layer as plain text. All string values, object keys, and their decoded
+views share one work ceiling. The ceiling is 1024 work units per UTF-16 code unit in the
+output strings and keys before decoding, with a floor of 16,777,216 work units. A refusal
+writes nothing.
+
+The reader does not decode a fifth layer, hex, compressed text, percent-encoded UTF-16, or
+IIS `%u` escapes. A base64 run glued to a prefix that decodes to a digit immediately before
+an address can hide that address even after realignment. A single base64-alphabet run over
+2 MiB after whitespace removal is outside the decode limit. Redaction refuses that run.
+The live credential check without `--redact` skips decoding it and refuses only if it finds
+a credential or exceeds the work ceiling. 6to4-style embedded addresses are outside redaction
+coverage.
+Read an intake before it goes anywhere public. Pick an `<output-root>` outside any
 tracked public path, and set CASA's `output_root` plugin option to the same directory (below),
 so briefs and drafts land there too.
 

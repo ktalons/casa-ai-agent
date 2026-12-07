@@ -18,6 +18,7 @@
 // *--- Imports ---*
 
 import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { TextDecoder } from "node:util";
 import { validateIntake } from "../Validate.ts";
 import { instantMicros, utcDate, windowDays } from "../lib/semantic.ts";
 
@@ -35,8 +36,16 @@ const MIN_PASSWORD_LENGTH = 8;
 // 2001:db8::/32 and 192.0.2.0/24, the documentation ranges aliases are drawn from.
 const DOC6_BASE = 0x20010db8n << 96n;
 const DOC4_BASE = 0xc0000200;
-// The shortest base64 run read; most shorter runs are plain words.
-const BLOB_MIN = 16;
+// Eight base64 characters can hold a short private address such as fd00::.
+const BLOB_MIN = 8;
+// Two MiB admits large command payloads while bounding a single base64 decode allocation.
+const BLOB_MAX = 2 * 1024 * 1024;
+// Four layers cover mixed percent and base64 wrappers while bounding recursion.
+const DECODE_DEPTH = 4;
+// 1024 units per code unit leave headroom for overlapping decoded views across the intake.
+const DECODE_WORK_PER_CHAR = 1024;
+// The 16 Mi-unit floor gives short intakes room for unusually dense encodings.
+const DECODE_WORK_FLOOR = 2 ** 24;
 const SYSMON_GROUP: Record<string, string> = { "1": "process_create", "3": "network_connect", "11": "file_create", "13": "registry_value_set", "22": "dns_query" };
 const LOGON_EVENTS = new Set(["4624", "4625", "4634"]);
 const SURICATA_EVENTS = new Set(["alert", "anomaly", "dns", "http", "tls", "flow", "fileinfo", "ssh", "smb"]);
@@ -62,25 +71,35 @@ live mode (no --replay):
 const V4_PRIVATE = String.raw`(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|169\.254)\.\d{1,3}\.\d{1,3}`;
 const V6_PRIVATE = "(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2})";
 // A digit or digit-dot before, or a digit or dot-digit after, means it is not an address.
-// One pass for plain addresses and reverse names, so a reverse name is taken whole and both are
-// numbered in the order they appear.
-const V4_ANY = new RegExp(String.raw`(?<!\d)(?<!\d\.)(?:(\d{1,3}(?:\.\d{1,3}){3})(\.in-addr\.arpa)|(${V4_PRIVATE}))(?!\d)(?!\.\d)`, "gi");
+const DOTTED = String.raw`\d{1,3}(?:\.\d{1,3}){3}`;
+const V4_ANY = String.raw`(?<!\d)(?<!\d\.)(?:(?<ptr4>${DOTTED})(?<arpa4>\.in-addr\.arpa)|(?<plain4>${V4_PRIVATE}))(?!\d)(?!\.\d)`;
 const V4_PORTED = new RegExp(String.raw`(?<!\d)(?<!\d\.)(${V4_PRIVATE})(?!\d)`, "g");
 const V4_ARPA = /(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})\.in-addr\.arpa/gi;
 const IS_V4_PRIVATE = new RegExp(`^${V4_PRIVATE}$`);
-const V6_ADDR = new RegExp(String.raw`(?<![0-9a-f:])(${V6_PRIVATE}:(?=[0-9a-f:])[0-9a-f:]*(?:\d{1,3}(?:\.\d{1,3}){3})?)(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f:]|\.\d)`, "gi");
-const V6_GLUED = new RegExp(`(?<=[0-9a-f:])${V6_PRIVATE}:(?=[0-9a-f:])`, "gi");
+const V6_ADDR = String.raw`(?<![0-9a-f:])(?<plain6>${V6_PRIVATE}:(?=[0-9a-f:])[0-9a-f:]*(?:${DOTTED})?)(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f:]|\.\d)`;
+const V6_PRIVATE_ADDR = new RegExp(V6_ADDR, "i");
+const V6_GLUED = new RegExp(`(?<=[0-9a-f:])${V6_PRIVATE}:(?=[0-9a-f:])`, "i");
+const HEX_COLONS = /[0-9a-f:]+(?:\.\d{1,3}){0,3}/gi;
+// Take a dotted tail with its prefix so a global IPv6 address can be kept whole.
+const V6_DOTTED = String.raw`(?<![0-9a-f:])(?<prefix6>[0-9a-f:]{0,38}:)(?<tail4>${DOTTED})(?!\d|\.\d|\.in-addr\.arpa)`;
 // A full ip6.arpa nibble name: 32 nibbles, lowest first.
-const ARPA6 = /((?:[0-9a-f]\.){32})(ip6\.arpa)/gi;
+const ARPA6 = /(?<ptr6>(?:[0-9a-f]\.){32})(?<arpa6>ip6\.arpa)/gi;
 // A ::ffff: (mapped) or 64:ff9b:: (NAT64) address ending in hex; the value decides which. Each open
 // stretch is capped at 39 characters, the longest IPv6 text, so a long run fails fast.
-const V6_MAPPED = /(?<![0-9a-f:])([0-9a-f:]{0,39}:(?:ffff|ff9b:[0-9a-f:]{0,39}):[0-9a-f]{1,4}:[0-9a-f]{1,4})(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f:]|\.\d)/gi;
+const V6_MAPPED = String.raw`(?<![0-9a-f:])(?<mapped6>[0-9a-f:]{0,39}:(?:ffff|ff9b:[0-9a-f:]{0,39}):[0-9a-f]{1,4}:[0-9a-f]{1,4})(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f:]|\.\d)`;
+// One pass keeps numbering in text order across equivalent spellings.
+const ADDRESSES = new RegExp([V6_ADDR, V6_DOTTED, V6_MAPPED, ARPA6.source, V4_ANY].join("|"), "gi");
 // The last 32 bits of a ::ffff: or ::ffff:0: form, and of any form under 64:ff9b:, in hex or dotted.
 const V4_IN_MAPPED = /:ffff:(?:0{1,4}:)?(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f:]|\.\d)/gi;
-const V4_IN_NAT64 = /(?<![0-9a-f:])(?:(?!64:ff9b:)[0-9a-f:])*64:ff9b:[0-9a-f:]*?:(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f:]|\.\d)/gi;
-const BLOB = new RegExp(`[A-Za-z0-9+/]{${BLOB_MIN},}={0,2}`, "g");
+const V4_IN_NAT64 = /64:ff9b:[0-9a-f:]{0,39}?:(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f:]|\.\d)/gi;
+const BLOB_BLOCK = /[A-Za-z0-9+/= \t\r\n]+/g;
+const BLOB = /[A-Za-z0-9+/]+={0,2}/g;
+const BLOB_SPACE = /[ \t\r\n]+/g;
+const PERCENT_RUN = /(?:%[0-9a-f]{2})+/gi;
+const UTF16_BE = new TextDecoder("utf-16be", { ignoreBOM: true });
 const SID = /(S-1-5-21-)(\d+)-(\d+)-(\d+)(?!\d)/gi;
-const GUID_TYPED = /^\{([0-9a-f]{8})-/i;
+const GUID_FIRST = /(?<![0-9a-z])[0-9a-f]{8}(?![0-9a-z])/gi;
+const GUID_TYPED = /^\{([0-9a-f]{8})(?=-[0-9a-f]{4}-)/i;
 // An alias begins and ends with a letter g to z, so text beside it never reads as part of an address.
 const ALIAS_EDGES = /^[g-z](?:.*[g-z])?$/i;
 const SAFE_TOKEN = /^[^\s=]{1,128}$/;
@@ -105,6 +124,8 @@ export interface Deps {
   now: () => number;
   stdout: (s: string) => void;
   stderr: (s: string) => void;
+  // Tests can lower the default ceiling without adding a CLI option.
+  decodeWorkLimit?: number;
 }
 
 export interface Options {
@@ -437,7 +458,7 @@ export function parseArgs(argv: string[]): Options {
 }
 
 function checkAliases(aliases: [string, string][]): void {
-  const probe = makeRedactor([], [], emptyTaken());
+  const probe = makeRedactor([], new Set(), emptyTaken());
   aliases.forEach(([from, to], i) => {
     if (!ALIAS_EDGES.test(to)) throw new UsageError(`--alias #${i + 1}: the alias must begin and end with a letter g to z`);
     if (probe(to) !== to || to.search(SID) !== -1 || /(?<![0-9a-z])[0-9a-f]{8}(?=-)/i.test(to)) throw new UsageError(`--alias #${i + 1}: the alias looks like an address, SID or GUID`);
@@ -472,7 +493,7 @@ function v4Value(d: string): number | null {
 /** The 128-bit value of an IPv6 address written without a zone, or null. */
 function v6Value(t: string): bigint | null {
   let s = t.toLowerCase();
-  const q = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  const q = /(?<=:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
   if (q) {
     const o = q.slice(1).map(Number);
     if (o.some((x) => x > 255)) return null;
@@ -494,6 +515,7 @@ const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const v4Text = (n: number): string => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
 const reversed = (dotted: string): string => dotted.split(".").reverse().join(".");
 const isMapped = (v: bigint): boolean => v >> 32n === 0xffffn;
+const isGlobal = (v: bigint): boolean => v >> 125n === 1n;
 // The NAT64 well-known prefix 64:ff9b::/96 carries an IPv4 address in its last 32 bits.
 const isNat64 = (v: bigint): boolean => v >> 32n === 0x64ff9bn << 64n;
 const isV6Private = (v: bigint): boolean => new RegExp(`^${V6_PRIVATE}$`, "i").test((v >> 112n).toString(16).padStart(4, "0"));
@@ -507,9 +529,8 @@ function embeddedPrivate(v: bigint): number | null {
 }
 
 /** One mapping per run: aliases, SIDs, GUID first fields, then private addresses, in that order. */
-function makeRedactor(aliases: [string, string][], guidPrefixes: string[], taken: Taken): (s: string) => string {
+function makeRedactor(aliases: [string, string][], guidPrefixes: Set<string>, taken: Taken): (s: string) => string {
   const literals = aliases.map(([from, to]): [RegExp, string] => [new RegExp(`(?<![A-Za-z0-9_-])${escapeRe(from)}(?![A-Za-z0-9_-])`, "gi"), to]);
-  const guidRe = guidPrefixes.length ? new RegExp(`(?<![0-9a-z])(?:${guidPrefixes.join("|")})(?=-)`, "gi") : null;
   const v4 = new Map<number, number>();
   const v6 = new Map<string, number>();
   const sids = new Map<string, number>();
@@ -537,46 +558,59 @@ function makeRedactor(aliases: [string, string][], guidPrefixes: string[], taken
     if (isMapped(v) || isNat64(v)) return null;
     return isV6Private(v) ? DOC6_BASE + BigInt(alias6(v.toString())) : null;
   };
+  /** Keeps the input address form where it carries a prefix or reverse-lookup suffix. */
+  const rewriteAddress = (m: RegExpMatchArray): string => {
+    if (m.groups === undefined) return m[0];
+    const { plain6, prefix6, tail4, mapped6, ptr6, arpa6, plain4, ptr4, arpa4 } = m.groups;
+    if (plain6 !== undefined) {
+      // A trailing single colon can be sentence punctuation.
+      const tail = /[^:]:$/.test(plain6) ? ":" : "";
+      const body = tail ? plain6.slice(0, -1) : plain6;
+      const value = v6Value(body);
+      const key = value === null ? `text:${body.toLowerCase()}` : value.toString();
+      return `2001:db8::${alias6(key).toString(16)}${tail}`;
+    }
+    if (tail4 !== undefined) {
+      const v = v6Value(m[0]);
+      if (v !== null && isGlobal(v)) return m[0];
+      const n = v4Value(tail4);
+      return n !== null && IS_V4_PRIVATE.test(tail4) ? `${prefix6}192.0.2.${alias4(n)}` : m[0];
+    }
+    if (mapped6 !== undefined) {
+      const v = v6Value(mapped6);
+      if (v === null || (!isMapped(v) && !isNat64(v))) return m[0];
+      const out = aliasOf(v);
+      if (out === null) return m[0];
+      // A zone index is not part of the address, so it is not written back.
+      return `${isNat64(out) ? "64:ff9b::" : "::ffff:"}${((out >> 16n) & 0xffffn).toString(16)}:${(out & 0xffffn).toString(16)}`;
+    }
+    if (ptr6 !== undefined) {
+      const out = aliasOf(fromNibbles(ptr6));
+      return out === null ? m[0] : `${nibbles(out)}.${arpa6}`;
+    }
+    const v4 = ptr4 === undefined ? plain4 : reversed(ptr4);
+    const n = v4Value(v4);
+    if (n === null || !IS_V4_PRIVATE.test(v4)) return m[0];
+    const alias = alias4(n);
+    return ptr4 === undefined ? `192.0.2.${alias}` : `${alias}.2.0.192${arpa4}`;
+  };
   return (s) => {
     let t = s;
-    for (const [re, to] of literals) t = t.replace(re, to);
+    for (const [re, to] of literals) t = t.replace(re, () => to);
     t = t.replace(SID, (m, head: string, a: string, b: string, c: string) => {
       if (a === "0" && b === "0") return m;
       const key = [a, b, c].map((x) => x.replace(/^0+(?=\d)/, "")).join("-");
       if (!sids.has(key)) sids.set(key, alloc(taken.sid, Number.MAX_SAFE_INTEGER, "account SIDs"));
       return `${head}0-0-${sids.get(key)}`;
     });
-    if (guidRe) t = t.replace(guidRe, "00000000");
-    t = t.replace(V6_ADDR, (_m, addr: string) => {
-      // A trailing single colon is sentence punctuation, not part of the address.
-      const tail = /[^:]:$/.test(addr) ? ":" : "";
-      const body = tail ? addr.slice(0, -1) : addr;
-      const value = v6Value(body);
-      const key = value === null ? `text:${body.toLowerCase()}` : value.toString();
-      return `2001:db8::${alias6(key).toString(16)}${tail}`;
-    });
-    t = t.replace(V4_ANY, (m, ptr: string | undefined, suffix: string | undefined, plain: string | undefined) => {
-      if (plain !== undefined) {
-        const value = v4Value(plain);
-        return value === null ? m : `192.0.2.${alias4(value)}`;
-      }
-      // A reverse name is rewritten only when the address it names is private; a public one stays whole.
-      if (ptr === undefined) return m;
-      const fwd = reversed(ptr);
-      const value = v4Value(fwd);
-      return value !== null && IS_V4_PRIVATE.test(fwd) ? `${alias4(value)}.2.0.192${suffix}` : m;
-    });
-    t = t.replace(ARPA6, (m, name: string, suffix: string) => {
-      const out = aliasOf(fromNibbles(name));
-      return out === null ? m : `${nibbles(out)}.${suffix}`;
-    });
-    // A zone index is not part of the address, so it is not written back.
-    return t.replace(V6_MAPPED, (m, addr: string) => {
-      const v = v6Value(addr);
-      const out = v === null ? null : aliasOf(v);
-      if (out === null || (!isMapped(out) && !isNat64(out))) return m;
-      return `${isNat64(out) ? "64:ff9b::" : "::ffff:"}${((out >> 16n) & 0xffffn).toString(16)}:${(out & 0xffffn).toString(16)}`;
-    });
+    if (guidPrefixes.size) t = t.replace(GUID_FIRST, (m) => guidPrefixes.has(m.toLowerCase()) ? "00000000" : m);
+    const parts: string[] = [];
+    let end = 0;
+    for (const m of t.matchAll(ADDRESSES)) {
+      parts.push(t.slice(end, m.index), rewriteAddress(m));
+      end = m.index + m[0].length;
+    }
+    return parts.length ? parts.join("") + t.slice(end) : t;
   };
 }
 
@@ -587,16 +621,26 @@ function mapStrings(v: unknown, f: (s: string) => string): unknown {
   return o ? Object.fromEntries(Object.entries(o).map(([k, x]) => [k, mapStrings(x, f)])) : v;
 }
 
-/** True when the hex-and-colon run ending at `end`, read back from `at`, is a global (2000::/3) address. */
+/** Checks the whole IPv6 address before classifying an embedded IPv4 spelling. */
 function inGlobal(s: string, at: number, end: number): boolean {
+  if (s[end] === "." && /\d/.test(s[end + 1] ?? "")) return false;
   let a = at;
-  while (a > 0 && /[0-9a-f:]/i.test(s[a - 1])) a--;
+  while (a > 0 && /[0-9a-f:]/i.test(s[a - 1])) {
+    if (end - a >= 45) return false;
+    a--;
+  }
   const v = v6Value(s.slice(a, end));
-  return v !== null && v >> 125n === 1n;
+  return v !== null && isGlobal(v);
 }
 
-/** Why a string still holds a private address or an unmapped SID in plain text, or null. */
-function plainLeftover(s: string): string | null {
+/** Explains which kind of private value remains without quoting it. */
+function plainLeftover(s: string, guidPrefixes: Set<string>): string | null {
+  // SECURITY: a decoded GUID first field can stand alone without punctuation.
+  if (guidPrefixes.size) {
+    for (const [first] of s.matchAll(GUID_FIRST)) if (guidPrefixes.has(first.toLowerCase())) return "a Sysmon GUID first field";
+  }
+  // The address and SID patterns require punctuation that most decoded views lack.
+  if (!/[.:-]/.test(s)) return null;
   for (const m of s.matchAll(V4_ARPA)) {
     const fwd = reversed(m[1]);
     if (v4Value(fwd) !== null && IS_V4_PRIVATE.test(fwd)) return "a private IPv4 address in a reverse-lookup name";
@@ -605,57 +649,146 @@ function plainLeftover(s: string): string | null {
     const v = fromNibbles(m[1]);
     if (embeddedPrivate(v) !== null || (!isMapped(v) && !isNat64(v) && isV6Private(v))) return "a private IPv6 address in a reverse-lookup name";
   }
-  const nat64 = /64:ff9b:/i.test(s) ? [...s.matchAll(V4_IN_NAT64)] : [];
-  for (const m of [...s.matchAll(V4_IN_MAPPED), ...nat64]) {
-    const n = m[3] === undefined ? Number.parseInt(m[1], 16) * 65536 + Number.parseInt(m[2], 16) : v4Value(m[3]);
-    if (n !== null && IS_V4_PRIVATE.test(v4Text(n)) && !inGlobal(s, m.index, m.index + m[0].length)) return "a private IPv4 address in an IPv4-mapped or NAT64 address";
+  for (const re of [V4_IN_MAPPED, V4_IN_NAT64]) {
+    for (const m of s.matchAll(re)) {
+      const n = m[3] === undefined ? Number.parseInt(m[1], 16) * 65536 + Number.parseInt(m[2], 16) : v4Value(m[3]);
+      if (n !== null && IS_V4_PRIVATE.test(v4Text(n)) && !inGlobal(s, m.index, m.index + m[0].length)) return "a private IPv4 address in an IPv4-mapped or NAT64 address";
+    }
   }
   // A reverse name of a public address may start like a private one; it is not an address.
   const masked = s.replace(V4_ARPA, (m) => " ".repeat(m.length));
-  for (const m of masked.matchAll(V4_PORTED)) if (v4Value(m[1]) !== null) return "a private IPv4 address";
+  for (const m of masked.matchAll(V4_PORTED)) {
+    if (v4Value(m[1]) !== null && !inGlobal(masked, m.index, m.index + m[0].length)) return "a private IPv4 address";
+  }
   for (const m of s.matchAll(SID)) if (!(m[2] === "0" && m[3] === "0")) return "an account SID";
-  if (new RegExp(V6_ADDR.source, "i").test(s)) return "a private IPv6 address";
-  for (const m of s.matchAll(V6_GLUED)) {
-    let a = m.index;
-    let b = m.index;
-    while (a > 0 && /[0-9a-f:]/i.test(s[a - 1])) a--;
-    while (b < s.length && /[0-9a-f:]/i.test(s[b])) b++;
-    const v = v6Value(s.slice(a, b));
+  if (V6_PRIVATE_ADDR.test(s)) return "a private IPv6 address";
+  for (const [run] of s.matchAll(HEX_COLONS)) {
+    if (!V6_GLUED.test(run)) continue;
+    const v = run.length <= 45 ? v6Value(run) : null;
     // Inside a global (2000::/3) address the group is only a group.
-    if (v === null || v >> 125n !== 1n) return "a private IPv6 address run into the text before it";
+    if (v === null || !isGlobal(v)) return "a private IPv6 address run into the text before it";
   }
   return null;
 }
 
-/** Each text a base64 run may hide: UTF-8 and UTF-16LE, from each of the four group offsets and both byte alignments. */
-function decodings(run: string): string[] {
-  const out: string[] = [];
-  for (let offset = 0; offset < 4; offset++) {
-    const bytes = Buffer.from(run.slice(offset), "base64");
-    out.push(bytes.toString("utf8"), bytes.toString("utf16le"), bytes.subarray(1).toString("utf16le"));
+// *--- Encoded Output Checks ---*
+
+type StringCheck = (s: string) => string | null;
+type Span = [start: number, end: number];
+
+/** Keeps individual runs and joined runs because an encoded block can sit inside prose. */
+function* base64Runs(s: string, changed?: Span[]): Generator<string> {
+  let next = 0;
+  const overlaps = (start: number, end: number): boolean => {
+    if (!changed) return true;
+    while (next < changed.length && changed[next][1] <= start) next++;
+    return next < changed.length && changed[next][0] < end;
+  };
+  for (const block of s.matchAll(BLOB_BLOCK)) {
+    const raw = block[0].trim();
+    const index = block.index + block[0].length - block[0].trimStart().length;
+    const joined = raw.replace(BLOB_SPACE, "");
+    // A percent-decoded view should only add a layer to blocks touched by that decoding.
+    const readJoined = joined.length < raw.length && overlaps(index, index + raw.length);
+    for (const part of raw.matchAll(BLOB)) {
+      const start = index + part.index;
+      if (part[0].length >= BLOB_MIN && overlaps(start, start + part[0].length)) yield part[0];
+    }
+    if (readJoined) {
+      for (const [run] of joined.matchAll(BLOB)) if (run.length >= BLOB_MIN) yield run;
+    }
   }
-  return out;
 }
 
-/** Why a string still holds a private address or an unmapped SID, in plain text or inside base64, or null. */
-function leftover(s: string): string | null {
-  const plain = plainLeftover(s);
-  if (plain) return plain;
-  // SECURITY: base64 hides text from every pattern above, so an encoded private value refuses the run.
-  for (const [run] of s.matchAll(BLOB)) {
-    if (decodings(run).some((d) => plainLeftover(d) !== null)) return "an encoded blob holding a private address or account SID";
+/** Reads each text representation at both UTF-16 byte alignments. */
+function* decodings(bytes: Buffer): Generator<string> {
+  yield bytes.toString("utf8");
+  for (let alignment = 0; alignment < 2; alignment++) {
+    const aligned = bytes.subarray(alignment, bytes.length - ((bytes.length - alignment) & 1));
+    yield aligned.toString("utf16le");
+    yield UTF16_BE.decode(aligned);
   }
-  return null;
 }
 
-function findLeftover(v: unknown, path: string): string | null {
+/** Counts the original text that contributes to the ceiling, including object keys. */
+function textLength(v: unknown): number {
+  if (typeof v === "string") return v.length;
+  if (Array.isArray(v)) return v.reduce<number>((length, x) => length + textLength(x), 0);
+  const o = obj(v);
+  let length = 0;
+  if (o) {
+    for (const [key, x] of Object.entries(o)) length += key.length + textLength(x);
+  }
+  return length;
+}
+
+/** Sets a floor for small intakes and lets tests lower the resulting ceiling. */
+function decodingCeiling(length: number, lowerLimit?: number): number {
+  const work = Math.max(DECODE_WORK_FLOOR, DECODE_WORK_PER_CHAR * length);
+  return lowerLimit !== undefined && Number.isSafeInteger(lowerLimit) ? Math.min(work, lowerLimit) : work;
+}
+
+/** Shares one work ceiling across every original string and its decoded views. */
+function encodedReader(check: StringCheck, remaining: number, refuseOversized: boolean): StringCheck {
+  const workLimit = "encoded text exceeds the decoding work limit";
+  /** Checks the last decoded view as plain text to end the walk after four encodings. */
+  const visit = (s: string, depth: number, changed?: Span[]): string | null => {
+    // SECURITY: charge for each view before scanning it to bound aggregate work.
+    if ((remaining -= s.length) < 0) return workLimit;
+    const found = check(s);
+    if (found) return depth === 0 ? found : `${found} inside encoded text`;
+    if (depth === DECODE_DEPTH) return null;
+
+    if (/%[0-9a-f]{2}/i.test(s)) {
+      // SECURITY: charge for replacing percent runs and recording spans before visiting the result.
+      if ((remaining -= s.length) < 0) return workLimit;
+      const spans: Span[] = [];
+      let removed = 0;
+      const decoded = s.replace(PERCENT_RUN, (run: string, index: number) => {
+        const plain = Buffer.from(run.replaceAll("%", ""), "hex").toString("utf8");
+        spans.push([index - removed, index - removed + plain.length]);
+        removed += run.length - plain.length;
+        return plain;
+      });
+      const problem = visit(decoded, depth + 1, spans);
+      if (problem) return problem;
+    }
+
+    const seen = new Set<string>();
+    for (const run of base64Runs(s, changed)) {
+      if (seen.has(run)) continue;
+      seen.add(run);
+      // SECURITY: cap decode allocation. Only redaction and diagnostic scrubbing require coverage of every run.
+      if (run.length > BLOB_MAX) {
+        if (refuseOversized) return "a base64 run exceeds the size limit";
+        continue;
+      }
+      // A run may start in adjacent text, shifting the base64 groups by up to three characters.
+      for (let offset = 0; offset < 4; offset++) {
+        // SECURITY: charge for the byte decode and five text conversions before allocating them.
+        if ((remaining -= 3 * (run.length - offset)) < 0) return workLimit;
+        const bytes = Buffer.from(run.slice(offset), "base64");
+        for (const decoded of decodings(bytes)) {
+          if (!decoded) continue;
+          const problem = visit(decoded, depth + 1);
+          if (problem) return problem;
+        }
+      }
+    }
+    return null;
+  };
+  return (root) => visit(root, 0);
+}
+
+/** Locates the first refused string without putting a rejected key in its path. */
+function findString(v: unknown, path: string, check: StringCheck): { path: string; why: string } | null {
   if (typeof v === "string") {
-    const why = leftover(v);
-    return why ? `${path}: ${why}` : null;
+    const why = check(v);
+    return why ? { path, why } : null;
   }
   if (Array.isArray(v)) {
     for (const [i, x] of v.entries()) {
-      const r = findLeftover(x, `${path}[${i}]`);
+      const r = findString(x, `${path}[${i}]`, check);
       if (r) return r;
     }
     return null;
@@ -663,15 +796,17 @@ function findLeftover(v: unknown, path: string): string | null {
   const o = obj(v);
   if (o) {
     for (const [k, x] of Object.entries(o)) {
-      const r = findLeftover(x, path ? `${path}.${k}` : k);
+      const why = check(k);
+      if (why) return { path: `${path || "intake"} (object key)`, why };
+      const r = findString(x, path ? `${path}.${k}` : k, check);
       if (r) return r;
     }
   }
   return null;
 }
 
-/** Rewrites every string in the intake with one mapping; refuses when a private value remains. */
-export function redactIntake(doc: Obj, aliases: [string, string][]): Obj {
+/** Rewrites plain text with one mapping and keeps the GUID prefixes for the output check. */
+function rewriteIntake(doc: Obj, aliases: [string, string][]): { out: Obj; prefixes: Set<string> } {
   const json = JSON.stringify(doc);
   const taken = emptyTaken();
   for (const m of json.matchAll(/(?<![\d.])192\.0\.2\.(\d{1,3})(?![\d.])/g)) taken.v4.add(Number(m[1]));
@@ -687,7 +822,7 @@ export function redactIntake(doc: Obj, aliases: [string, string][]): Obj {
   // Reserve by value, so an expanded or zero-padded spelling of 2001:db8::n keeps its number too.
   for (const m of json.matchAll(/[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}/gi)) reserve6(v6Value(m[0]));
   for (const m of json.matchAll(/S-1-5-21-0-0-(\d+)(?!\d)/gi)) taken.sid.add(Number(m[1]));
-  // Only a typed Sysmon GUID field teaches a prefix, so free text cannot get one zeroed.
+  // SECURITY: learn prefixes from typed Sysmon GUID fields so free text cannot teach them.
   const prefixes = new Set<string>();
   for (const d of (doc.detections as Obj[]) ?? []) {
     for (const group of Object.values(obj(d.sysmon) ?? {})) {
@@ -697,10 +832,29 @@ export function redactIntake(doc: Obj, aliases: [string, string][]): Obj {
       }
     }
   }
-  const out = mapStrings(doc, makeRedactor(aliases, [...prefixes], taken)) as Obj;
-  const bad = findLeftover(out, "");
-  if (bad) throw new RunError(`redaction left a private value at ${bad}; nothing written`);
+  const out = mapStrings(doc, makeRedactor(aliases, prefixes, taken)) as Obj;
+  return { out, prefixes };
+}
+
+/** Applies the requested rewrite and checks every output string and key under one ceiling. */
+function prepareIntake(doc: Obj, aliases: [string, string][] | null, spellings: string[], workLimit?: number): Obj {
+  if (!aliases && !spellings.length) return doc;
+  const redacted = aliases && rewriteIntake(doc, aliases);
+  const out = redacted?.out ?? doc;
+  const ceiling = decodingCeiling(textLength(out), workLimit);
+  // SECURITY: encoded private values need a refusal because the rewriter only changes plain text.
+  const check = (s: string): string | null => checkCredential(s, spellings) ?? (redacted ? plainLeftover(s, redacted.prefixes) : null);
+  const bad = findString(out, "", encodedReader(check, ceiling, redacted !== null));
+  if (bad) {
+    const at = redacted && !bad.why.startsWith(CREDENTIAL_FOUND) ? `redaction refused at ${bad.path}: ` : "";
+    throw new RunError(`${at}${bad.why}; nothing written`);
+  }
   return out;
+}
+
+/** Rewrites private values in an intake and refuses output with any remaining private values. */
+export function redactIntake(doc: Obj, aliases: [string, string][]): Obj {
+  return prepareIntake(doc, aliases, []);
 }
 
 // *--- Core Logic ---*
@@ -956,6 +1110,12 @@ async function liveRun(o: Options, deps: Deps, live: Live): Promise<Obj> {
 
 // *--- Entry Point ---*
 
+const CREDENTIAL_FOUND = "the intake holds the indexer credentials";
+
+const credentialSpellings = (secrets: string[]): string[] => secrets.flatMap((x) => [x, JSON.stringify(x).slice(1, -1)]);
+const checkCredential = (s: string, spellings: string[]): string | null => spellings.some((x) => s.includes(x)) ? CREDENTIAL_FOUND : null;
+
+/** Builds and checks the complete artifact before the caller writes it. */
 async function run(o: Options, deps: Deps, register: (s: string[]) => void): Promise<string> {
   let secrets: string[] = [];
   let doc: Obj;
@@ -967,16 +1127,11 @@ async function run(o: Options, deps: Deps, register: (s: string[]) => void): Pro
     register(secrets);
     doc = await liveRun(o, deps, live);
   }
-  if (o.redact) doc = redactIntake(doc, o.aliases);
+  const spellings = credentialSpellings(secrets);
+  doc = prepareIntake(doc, o.redact ? o.aliases : null, spellings, deps.decodeWorkLimit);
   const json = `${JSON.stringify(doc, null, 2)}\n`;
-  // SECURITY: a credential inside alert data must not reach the output either, in any spelling.
-  const strings: string[] = [];
-  mapStrings(doc, (x) => {
-    strings.push(x);
-    return x;
-  });
-  const spellings = secrets.flatMap((x) => [x, JSON.stringify(x).slice(1, -1)]);
-  if (secrets.some((x) => strings.some((t) => t.includes(x))) || spellings.some((x) => json.includes(x))) throw new RunError("the intake holds the indexer credentials; nothing written");
+  // SECURITY: also check the serialized artifact for credentials spanning JSON syntax.
+  if (checkCredential(json, spellings)) throw new RunError(`${CREDENTIAL_FOUND}; nothing written`);
   const result = validateIntake(doc);
   if (result.errors.length) throw new RunError(`the intake failed validation: ${result.errors.slice(0, 5).join("; ")}`);
   const detections = doc.detections as unknown[];
@@ -987,14 +1142,26 @@ async function run(o: Options, deps: Deps, register: (s: string[]) => void): Pro
 /** Runs the CLI against injected dependencies and returns the exit code. */
 export async function main(argv: string[], deps: Deps): Promise<number> {
   let secrets: string[] = [];
-  // SECURITY: a secret may reach a message raw or JSON-escaped (a validation error quotes values).
-  const scrub = (m: string) => secrets.flatMap((s) => [s, JSON.stringify(s).slice(1, -1)]).reduce((acc, s) => acc.split(s).join("[redacted]"), m);
+  // SECURITY: validation errors can quote alert text, including encoded credentials.
+  const stderr = (m: string): void => {
+    if (!secrets.length) {
+      deps.stderr(m);
+      return;
+    }
+    const spellings = credentialSpellings(secrets);
+    const scrubbed = spellings.reduce((acc, s) => acc.split(s).join("[redacted]"), m);
+    const check = (s: string): string | null => checkCredential(s, spellings);
+    const safe = (message: string): boolean => !encodedReader(check, decodingCeiling(message.length), true)(message);
+    const fallback = "wazuh: [redacted]\n";
+    if (safe(scrubbed)) deps.stderr(scrubbed);
+    else if (safe(fallback)) deps.stderr(fallback);
+  };
   // SECURITY: registered before parseArgs, so no argument-parsing message can carry the environment password.
   const pass = deps.env.WAZUH_INDEXER_PASS;
   if (pass) secrets = [pass, Buffer.from(`${deps.env.WAZUH_INDEXER_USER ?? ""}:${pass}`).toString("base64")];
   try {
     const o = parseArgs(argv);
-    const json = await run(o, { ...deps, stderr: (s) => deps.stderr(scrub(s)) }, (s) => {
+    const json = await run(o, { ...deps, stderr }, (s) => {
       secrets = [...secrets, ...s];
     });
     if (o.out !== undefined) writeFileSync(o.out, json);
@@ -1002,11 +1169,11 @@ export async function main(argv: string[], deps: Deps): Promise<number> {
     return 0;
   } catch (err) {
     if (err instanceof UsageError) {
-      deps.stderr(`wazuh: ${scrub(err.message)}\n`);
+      stderr(`wazuh: ${err.message}\n`);
       return 2;
     }
     const msg = err instanceof RunError ? err.message : `unexpected failure (${errCode(err)})`;
-    deps.stderr(`wazuh: ${scrub(msg)}\n`);
+    stderr(`wazuh: ${msg}\n`);
     return 1;
   }
 }
