@@ -338,6 +338,12 @@ test("time bounds: a truncated input's first and last detections are edges of th
   expect(rule).toMatch(/truncated[^.]*earliest and latest detections are the edges of what was collected, never the start or end of the activity/);
 });
 
+test("time bounds: a truncated input's brief names what the cut hides and keeps its conclusions to what was included", () => {
+  const rule = section(read(STANDARDS), "## 3. Anti-fabrication").replace(/\s+/g, " ");
+  expect(rule).toMatch(/what the cut hides: when the activity started, how far it reached beyond the detections shown, and whether anything outside them succeeded/);
+  expect(rule).toMatch(/conclusion covers the included detections only/);
+});
+
 test("verdict framing: a benign outcome refutes the threat hypothesis instead of supporting a benign one", () => {
   const hypothesize = section(read(INVESTIGATE), "### 2. HYPOTHESIZE").replace(/\s+/g, " ");
   expect(hypothesize).toMatch(/threat reading the detections themselves assert/);
