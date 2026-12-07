@@ -328,7 +328,7 @@ describe("live mode", () => {
     // Twice the cap, so discarded hits can be replaced without a second query.
     expect(q.size).toBe(10);
     expect(q.track_total_hits).toBe(true);
-    expect(q.sort).toEqual([{ "@timestamp": { order: "desc" } }]);
+    expect(q.sort).toEqual([{ "@timestamp": { order: "desc" } }, { _index: { order: "asc" } }, { _id: { order: "asc" } }]);
     const [range, should] = q.query.bool.filter;
     expect(range.range["@timestamp"].gte).toBe("2026-08-03T06:00:00Z");
     expect(should.bool.minimum_should_match).toBe(1);
@@ -411,7 +411,7 @@ describe("live mode", () => {
   });
 
   test("live-only and replay-only flags are checked", async () => {
-    expect((await run(["--window-end", "2026-08-04T06:00:00Z"], { env: liveEnv })).code).toBe(2);
+    expect((await run(["--window-end", "2026-08-04T25:00:00Z"], { env: liveEnv })).code).toBe(2);
     expect((await run(["--replay", SAMPLE, "--url", "https://indexer.example"])).code).toBe(2);
     expect((await run(["--replay", SAMPLE, "--out", "a", "--stdout"])).code).toBe(2);
     expect((await run(["--replay", SAMPLE, "--min-level", "17"])).code).toBe(2);
@@ -510,6 +510,213 @@ describe("review findings", () => {
     const text = allStrings(JSON.parse(r.out)).join("\n");
     expect(text).toContain("2001:0db8:0000:0000:0000:0000:0000:0001");
     expect(text).not.toMatch(/2001:db8::1(?![0-9a-f])/i);
+  });
+});
+
+// *--- Lab Windows ---*
+
+type SortValues = [number, string, string];
+type LabHit = Hit & {
+  sort: SortValues;
+  _source: { id: string; agent: { name: string }; rule: { id: string; description?: string } };
+};
+
+/** Builds a lab hit with separate source and indexer IDs so duplicates can span pages. */
+function labHit(id: string, timestamp: string, agent = "corpws01", level = 12, index = "wazuh-alerts-4.x-2026.08.04"): LabHit {
+  return {
+    _id: id,
+    sort: [Date.parse(timestamp), index, id],
+    _source: { id, "@timestamp": timestamp, agent: { name: agent }, rule: { id: "100340", level, description: "Lab alert" } },
+  };
+}
+
+/** Sorts by the indexer's cursor fields so equal timestamps behave like a live page. */
+function compareSort(a: SortValues, b: SortValues): number {
+  return b[0] - a[0] || a[1].localeCompare(b[1]) || a[2].localeCompare(b[2]);
+}
+
+/** Serves date and name filters to both searches, with buckets over all matched pages. */
+function labIndexer(hits: LabHit[], seen: Call[]): FetchFn {
+  return async (url, init) => {
+    seen.push({ url, init });
+    const body = JSON.parse(init.body) as {
+      size: number; search_after?: SortValues; aggs?: unknown;
+      query: { bool: { filter: {
+        range?: { "@timestamp": { gte: string; lte: string } };
+        terms?: { "agent.name": string[] };
+        bool?: { should: [{ range: { "rule.level": { gte: number } } }] };
+      }[] } };
+    };
+    const filters = body.query.bool.filter;
+    const range = filters[0].range?.["@timestamp"];
+    if (!range) throw new Error("missing query window");
+    const names = filters.find((filter) => filter.terms)?.terms?.["agent.name"];
+    const inWindow = hits.filter((hit) => hit.sort[0] >= Date.parse(range.gte) && hit.sort[0] <= Date.parse(range.lte)
+      && (names === undefined || names.includes(hit._source.agent.name)));
+    if (body.size === 0) {
+      const agents = new Set(inWindow.map((hit) => hit._source.agent.name));
+      const last = inWindow.reduce<number | null>((latest, hit) => Math.max(latest ?? hit.sort[0], hit.sort[0]), null);
+      return Response.json({ aggregations: { agents: { value: agents.size }, last: { value: last } } });
+    }
+    const floor = filters.find((filter) => filter.bool)?.bool?.should[0].range["rule.level"].gte ?? 0;
+    const matched = inWindow.filter((hit) => hit._source.rule.level >= floor);
+    const days = new Map<number, number>();
+    for (const hit of matched) {
+      const day = Math.floor(hit.sort[0] / 86_400_000) * 86_400_000;
+      days.set(day, (days.get(day) ?? 0) + 1);
+    }
+    const cursor = body.search_after;
+    const page = matched.filter((hit) => cursor === undefined || compareSort(hit.sort, cursor) > 0)
+      .sort((a, b) => compareSort(a.sort, b.sort)).slice(0, body.size);
+    const buckets = [...days].map(([key, doc_count]) => ({ key, doc_count }));
+    return Response.json({ hits: { total: { value: matched.length }, hits: page },
+      ...(body.aggs !== undefined ? { aggregations: { per_day: { buckets } } } : {}) });
+  };
+}
+
+describe("lab windows", () => {
+  test("live window: a historical window uses exact bounds for detections and pipeline", async () => {
+    const seen: Call[] = [];
+    const hits = [
+      labHit("too-early", "2026-08-03T23:30:00.250Z", "corpws03"),
+      labHit("start", "2026-08-03T23:30:00.251Z"),
+      labHit("end", "2026-08-04T05:30:00.250Z", "corpws02"),
+      labHit("too-late", "2026-08-04T05:30:00.251Z", "corpws04"),
+    ];
+    const r = await run(["--window-end", "2026-08-04T01:30:00.250001-04:00", "--lookback", "6h"], { env: liveEnv, fetch: labIndexer(hits, seen) });
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    const start = "2026-08-03T23:30:00.250001Z", end = "2026-08-04T05:30:00.250001Z";
+    expect(doc.window).toEqual({ start, end, lookback_hours: 6 });
+    expect(doc.generated).toBe("2026-08-04T06:00:00Z");
+    expect(detections(r).map((d) => d.alert_id)).toEqual(["end", "start"]);
+    expect(doc.counts).toEqual([{ date: "2026-08-03", matched: 1, included: 1 }, { date: "2026-08-04", matched: 1, included: 1 }]);
+    expect(doc.pipeline).toEqual({ collector_ok: true, agents_reporting: 2, last_event_seen: "2026-08-04T05:30:00.250Z" });
+    expect(seen).toHaveLength(2);
+    for (const call of seen) expect(JSON.parse(call.init.body).query.bool.filter[0]).toEqual({
+      range: { "@timestamp": { gte: "2026-08-03T23:30:00.251Z", lte: "2026-08-04T05:30:00.25Z" } },
+    });
+  });
+
+  const agentHits = [
+    labHit("selected", "2026-08-03T23:00:00Z"),
+    labHit("case-differs", "2026-08-04T01:00:00Z", "corpWS01"),
+    labHit("prefix-only", "2026-08-04T02:00:00Z", "corpws010"),
+    labHit("below-floor", "2026-08-04T03:00:00Z", "corpws02", 5),
+    labHit("unselected", "2026-08-04T04:00:00Z", "corpws03"),
+  ];
+  const agentFlags = ["--agent", "corpws01", "--agent=corpws02"];
+
+  test("agent filter: live queries use exact names for detections and pipeline counts", async () => {
+    const seen: Call[] = [];
+    const r = await run(agentFlags, { env: liveEnv, fetch: labIndexer(agentHits, seen) });
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    expect(detections(r).map((d) => d.alert_id)).toEqual(["selected"]);
+    expect(doc.counts).toEqual([{ date: "2026-08-03", matched: 1, included: 1 }, { date: "2026-08-04", matched: 0, included: 0 }]);
+    expect(doc.pipeline).toEqual({ collector_ok: true, agents_reporting: 2, last_event_seen: "2026-08-04T03:00:00.000Z" });
+    expect(seen).toHaveLength(2);
+    for (const call of seen) expect(JSON.parse(call.init.body).query.bool.filter).toContainEqual({ terms: { "agent.name": ["corpws01", "corpws02"] } });
+  });
+
+  test("agent filter: replay counts and pipeline use the same exact names", async () => {
+    const file = join(dir, "agent-filter.jsonl");
+    writeFileSync(file, agentHits.map((hit) => JSON.stringify(hit)).join("\n"));
+    const r = await run(["--replay", file, ...agentFlags]);
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    expect(doc.window.end).toBe("2026-08-04T04:00:00Z");
+    expect(detections(r).map((d) => d.alert_id)).toEqual(["selected"]);
+    expect(doc.counts).toEqual([{ date: "2026-08-03", matched: 1, included: 1 }, { date: "2026-08-04", matched: 0, included: 0 }]);
+    expect(doc.pipeline).toEqual({ collector_ok: true, agents_reporting: 2, last_event_seen: "2026-08-04T03:00:00Z" });
+  });
+
+  test("agent filter: an empty name is a usage error in live mode and replay", async () => {
+    const seen: Call[] = [];
+    for (const argv of [["--agent", ""], ["--replay", SAMPLE, "--agent="]]) {
+      const r = await run(argv, { env: liveEnv, fetch: labIndexer([], seen) });
+      expect(r.code).toBe(2);
+      expect(r.err).toContain("--agent needs a name");
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  test("live paging: finds usable alerts behind many discards and exhausts the matches", async () => {
+    const seen: Call[] = [];
+    const newer = "2026-08-04T04:00:00Z", older = "2026-08-03T22:00:00Z";
+    const broken = Array.from({ length: 9 }, (_, i) => {
+      const hit = labHit(`broken-${i}`, i < 7 ? newer : older);
+      delete hit._source.rule.description;
+      return hit;
+    });
+    broken[0]._source["@timestamp"] = "invalid";
+    const first = labHit("first", "2026-08-04T03:00:00Z");
+    const duplicate = labHit("duplicate", older);
+    duplicate._source.id = first._source.id;
+    const hits = [...broken, first, duplicate, labHit("last", "2026-08-03T21:00:00Z")];
+    const r = await run(["--cap", "2"], { env: liveEnv, fetch: labIndexer(hits, seen) });
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    expect(detections(r).map((d) => d.alert_id)).toEqual(["first", "last"]);
+    expect(doc.truncated).toBe(false);
+    expect(doc.counts).toEqual([{ date: "2026-08-03", matched: 1, included: 1 }, { date: "2026-08-04", matched: 1, included: 1 }]);
+    expect(r.err).toContain("skipped 10 hit(s)");
+    expect(seen.map((call) => JSON.parse(call.init.body).size)).toEqual([4, 4, 4, 0]);
+  });
+
+  test("live paging: equal timestamps and index-local IDs survive a page boundary", async () => {
+    const seen: Call[] = [];
+    const timestamp = "2026-08-04T04:00:00Z";
+    const a = labHit("a", timestamp);
+    const b = labHit("b", timestamp);
+    delete a._source.rule.description;
+    delete b._source.rule.description;
+    const c = labHit("a", timestamp, "corpws02", 12, "wazuh-alerts-4.x-2026.08.04-copy");
+    c._source.id = "c";
+    const r = await run(["--cap", "1"], { env: liveEnv, fetch: labIndexer([c, b, a], seen) });
+    expect(r.code).toBe(0);
+    expect(detections(r).map((d) => d.alert_id)).toEqual(["c"]);
+    expect(JSON.parse(seen[1].init.body).search_after).toEqual(b.sort);
+    expect(JSON.parse(r.out).truncated).toBe(false);
+  });
+
+  test("live paging: marks truncation when matches remain unread after the cap", async () => {
+    const seen: Call[] = [];
+    const timestamp = "2026-08-04T04:00:00Z";
+    const firstPage = [labHit("a", timestamp), labHit("b", timestamp)];
+    for (const hit of firstPage) delete hit._source.rule.description;
+    const trailingDiscard = labHit("d", timestamp);
+    delete trailingDiscard._source.rule.description;
+    const hits = [...firstPage, labHit("c", timestamp), trailingDiscard, labHit("e", timestamp)];
+    const r = await run(["--cap", "1"], { env: liveEnv, fetch: labIndexer(hits, seen) });
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    expect(detections(r).map((d) => d.alert_id)).toEqual(["c"]);
+    expect(doc.truncated).toBe(true);
+    expect(doc.counts).toEqual([{ date: "2026-08-03", matched: 0, included: 0 }, { date: "2026-08-04", matched: 2, included: 1 }]);
+    expect(seen.map((call) => JSON.parse(call.init.body).size)).toEqual([2, 2, 0]);
+  });
+
+  test("live paging: refuses at the 16-page bound when the indexer keeps returning discards", async () => {
+    let pages = 0;
+    const fetch: FetchFn = async (_url, init) => {
+      const { size } = JSON.parse(init.body) as { size: number };
+      if (size === 0 || pages === 17) throw new Error("unexpected search after the paging bound");
+      const timestamp = "2026-08-04T04:00:00Z";
+      const hits = Array.from({ length: size }, (_, i) => {
+        const hit = labHit(`broken-${String(pages * size + i).padStart(3, "0")}`, timestamp);
+        delete hit._source.rule.description;
+        return hit;
+      });
+      pages++;
+      return Response.json({ hits: { total: { value: 100_000 }, hits },
+        aggregations: { per_day: { buckets: [{ key: Date.parse("2026-08-04T00:00:00Z"), doc_count: 100_000 }] } } });
+    };
+    const r = await run(["--cap", "1"], { env: liveEnv, fetch });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("16-page limit");
+    expect(r.out).toBe("");
+    expect(pages).toBe(16);
   });
 });
 

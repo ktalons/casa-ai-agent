@@ -29,8 +29,10 @@ const CONSUMER = "casa-ai-agent (github.com/ktalons/casa-ai-agent)";
 const NOTE = "Deterministic intake. Reasoning happens in CASA, not here.";
 const INDEX = "wazuh-alerts-*";
 const REQUEST_TIMEOUT_MS = 30_000;
-// The indexer refuses a search past this many hits (index.max_result_window default).
+// The indexer caps each page at this size by default (index.max_result_window).
 const MAX_RESULT_WINDOW = 10_000;
+// This allows up to 32 times the detection cap in hits while bounding repeated searches.
+const MAX_LIVE_PAGES = 16;
 // Below this length a password is likely to occur in ordinary alert text.
 const MIN_PASSWORD_LENGTH = 8;
 // 2001:db8::/32 and 192.0.2.0/24, the documentation ranges aliases are drawn from.
@@ -49,7 +51,7 @@ const DECODE_WORK_FLOOR = 2 ** 24;
 const SYSMON_GROUP: Record<string, string> = { "1": "process_create", "3": "network_connect", "11": "file_create", "13": "registry_value_set", "22": "dns_query" };
 const LOGON_EVENTS = new Set(["4624", "4625", "4634"]);
 const SURICATA_EVENTS = new Set(["alert", "anomaly", "dns", "http", "tls", "flow", "fileinfo", "ssh", "smb"]);
-const VALUE_FLAGS = new Set(["--replay", "--out", "--min-level", "--include-rules", "--cap", "--lookback", "--window-end", "--alias", "--recon-delta", "--source", "--url", "--password-file", "--ca-file"]);
+const VALUE_FLAGS = new Set(["--replay", "--out", "--min-level", "--include-rules", "--cap", "--lookback", "--window-end", "--agent", "--alias", "--recon-delta", "--source", "--url", "--password-file", "--ca-file"]);
 const BOOL_FLAGS = new Set(["--stdout", "--redact"]);
 const USAGE = `usage: bun intake/producers/wazuh.ts [--replay <file.jsonl|file.json>] [options]
   --out <path> | --stdout   where the intake goes (default: stdout)
@@ -57,12 +59,14 @@ const USAGE = `usage: bun intake/producers/wazuh.ts [--replay <file.jsonl|file.j
   --include-rules <a,b>     rule IDs admitted below the floor
   --cap <n>                 most detections kept (default 200)
   --lookback <24h|3d>       window length (default 24h)
-  --window-end <instant>    replay only: window end (default: newest alert, rounded up)
+  --window-end <instant>    ISO 8601 window end (default: now live, newest alert in replay, rounded up)
+  --agent <name>            exact agent.name in live mode and replay (repeatable)
   --redact                  rewrite private addresses, SIDs and GUIDs
   --alias <host>=<alias>    replace a literal under --redact (repeatable)
   --recon-delta <file.json> {markdown, baseline, changes}
   --source <name>           source field (default wazuh)
 live mode (no --replay):
+  At most ${MAX_LIVE_PAGES} alert pages. The run fails if more pages are needed.
   --url <https url> | WAZUH_INDEXER_URL
   WAZUH_INDEXER_USER, and the password from WAZUH_INDEXER_PASS or --password-file <path>
   --ca-file <path> | WAZUH_INDEXER_CA`;
@@ -136,6 +140,7 @@ export interface Options {
   cap: number;
   lookbackHours: number;
   windowEnd?: bigint;
+  agents: Set<string>;
   redact: boolean;
   aliases: [string, string][];
   reconDelta?: string;
@@ -228,13 +233,16 @@ function normalizeInstant(s: string): string {
   return s.replace(/([+-]\d{2})(\d{2})$/, "$1:$2").replace(/(\.\d{6})\d+/, "$1");
 }
 
+/** Formats UTC instants with a nonnegative fractional part even before the epoch. */
 function fmtMicros(m: bigint): string {
-  const base = new Date(Number(m / 1_000_000n) * 1000).toISOString().slice(0, 19);
-  const frac = (m % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
+  const fraction = (m % 1_000_000n + 1_000_000n) % 1_000_000n;
+  const base = new Date(Number((m - fraction) / 1000n)).toISOString().slice(0, 19);
+  const frac = fraction.toString().padStart(6, "0").replace(/0+$/, "");
   return `${base}${frac ? `.${frac}` : ""}Z`;
 }
 
 const ceilSecond = (m: bigint): bigint => ((m + 999_999n) / 1_000_000n) * 1_000_000n;
+const floorMillisecond = (m: bigint): bigint => m - (m % 1000n + 1000n) % 1000n;
 const hostOf = (u: URL): string => u.host;
 
 function errCode(e: unknown): string {
@@ -392,7 +400,7 @@ function numFlag(flag: string, v: string, min: number, max: number): number {
 
 /** Parses argv into Options; throws UsageError. Neither a flag name nor its value is ever echoed. */
 export function parseArgs(argv: string[]): Options {
-  const o: Options = { minLevel: 12, include: [], cap: 200, lookbackHours: 24, redact: false, aliases: [], source: "wazuh" };
+  const o: Options = { minLevel: 12, include: [], cap: 200, lookbackHours: 24, agents: new Set(), redact: false, aliases: [], source: "wazuh" };
   let stdout = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -417,6 +425,7 @@ export function parseArgs(argv: string[]): Options {
       case "--out": o.out = value; break;
       case "--min-level": o.minLevel = numFlag(name, value, 0, 16); break;
       case "--cap": o.cap = numFlag(name, value, 1, MAX_RESULT_WINDOW); break;
+      case "--agent": if (value.trim() === "") throw new UsageError("--agent needs a name"); o.agents.add(value); break;
       case "--source": if (value.trim() === "") throw new UsageError("--source needs a name"); o.source = value; break;
       case "--recon-delta": o.reconDelta = value; break;
       case "--url": o.url = value; break;
@@ -451,7 +460,6 @@ export function parseArgs(argv: string[]): Options {
   }
   if (stdout && o.out !== undefined) throw new UsageError("--out and --stdout cannot be combined");
   if (o.aliases.length && !o.redact) throw new UsageError("--alias needs --redact");
-  if (o.replay === undefined && o.windowEnd !== undefined) throw new UsageError("--window-end applies to replay only");
   if (o.replay !== undefined && (o.url !== undefined || o.passwordFile !== undefined || o.caFile !== undefined)) throw new UsageError("--url, --password-file and --ca-file apply to live mode only");
   checkAliases(o.aliases);
   return o;
@@ -970,7 +978,12 @@ function replay(o: Options, file: string, deps: Deps): Obj {
     end = ceilSecond(recs.reduce((m, r) => (r.micros > m ? r.micros : m), 0n));
   }
   const start = end - BigInt(o.lookbackHours) * 3_600_000_000n;
-  const inWin = recs.filter((r) => r.micros >= start && r.micros <= end);
+  const inWin = recs.filter((r) => {
+    if (r.micros < start || r.micros > end) return false;
+    if (o.agents.size === 0) return true;
+    const name = at(r.src, "agent", "name");
+    return typeof name === "string" && o.agents.has(name);
+  });
   const include = new Set(o.include);
   const seen = new Set<string>();
   const matched: Rec[] = [];
@@ -1067,58 +1080,102 @@ async function search(live: Live, deps: Deps, body: unknown): Promise<unknown> {
   }
 }
 
-async function liveRun(o: Options, deps: Deps, live: Live): Promise<Obj> {
-  const start = BigInt(Math.floor(deps.now() / 1000) * 1000) * 1000n - BigInt(o.lookbackHours) * 3_600_000_000n;
-  // The window end is taken after the query, so the query runs to the whole second above now.
-  const range = (end: bigint) => ({ range: { "@timestamp": { gte: fmtMicros(start), lte: fmtMicros(end) } } });
-  const upper = ceilSecond(BigInt(deps.now()) * 1000n);
-  const should: unknown[] = [{ range: { "rule.level": { gte: o.minLevel } } }];
-  if (o.include.length) should.push({ terms: { "rule.id": o.include } });
-  // Discarded hits (duplicates, missing fields) are replaced from the extra hits, up to the window limit.
-  const main = await search(live, deps, {
-    size: Math.min(o.cap * 2, MAX_RESULT_WINDOW),
-    track_total_hits: true,
-    sort: [{ "@timestamp": { order: "desc" } }],
-    query: { bool: { filter: [range(upper), { bool: { should, minimum_should_match: 1 } }] } },
-    aggs: { per_day: { date_histogram: { field: "@timestamp", calendar_interval: "day", time_zone: "UTC", min_doc_count: 0 } } },
-  });
-  const hits = at(main, "hits", "hits");
-  const buckets = at(main, "aggregations", "per_day", "buckets");
-  if (!Array.isArray(hits) || !Array.isArray(buckets)) throw new RunError(`indexer at ${hostOf(live.base)} answered with an unexpected shape`);
-  // The query ran to `upper`, so the window ends there: nothing after it was asked for.
-  const end = upper;
+/** Reads the first page's histogram, which covers the full query window. */
+function liveDayCounts(response: unknown): Map<string, number> {
+  const buckets = at(response, "aggregations", "per_day", "buckets");
+  if (!Array.isArray(buckets)) throw new RunError("the indexer response is missing day buckets");
   const matched = new Map<string, number>();
-  let total = 0;
   for (const b of buckets) {
     const key = at(b, "key");
     const n = int(at(b, "doc_count"));
-    if (typeof key !== "number" || n === null) throw new RunError(`indexer at ${hostOf(live.base)} sent a malformed day bucket`);
+    if (typeof key !== "number" || !Number.isSafeInteger(key) || n === null) throw new RunError("the indexer sent a malformed day bucket");
     matched.set(utcDate(BigInt(key) * 1000n), n);
-    total += n;
   }
+  return matched;
+}
+
+/** Reads the indexed time for a discarded hit because its source timestamp may be missing. */
+function indexedMicros(hit: unknown): bigint | null {
+  const sort = at(hit, "sort");
+  if (!Array.isArray(sort)) return null;
+  const timestamp = sort[0];
+  if (typeof timestamp === "number" && Number.isSafeInteger(timestamp)) return BigInt(timestamp) * 1000n;
+  return typeof timestamp === "string" ? instantMicros(timestamp) : null;
+}
+
+/** Fills the cap across pages and subtracts each discarded hit from the query counts once. */
+async function liveMatches(o: Options, deps: Deps, live: Live, filters: unknown[]): Promise<{ recs: Rec[]; matched: Map<string, number>; total: number }> {
+  const should: unknown[] = [{ range: { "rule.level": { gte: o.minLevel } } }];
+  if (o.include.length) should.push({ terms: { "rule.id": o.include } });
+  const query = {
+    size: Math.min(o.cap * 2, MAX_RESULT_WINDOW),
+    track_total_hits: true,
+    // NOTE: A document ID is unique within an index. The index name breaks ties across the wildcard.
+    sort: [{ "@timestamp": { order: "desc" } }, { _index: { order: "asc" } }, { _id: { order: "asc" } }],
+    query: { bool: { filter: [...filters, { bool: { should, minimum_should_match: 1 } }] } },
+  };
+  let response = await search(live, deps, {
+    ...query,
+    aggs: { per_day: { date_histogram: { field: "@timestamp", calendar_interval: "day", time_zone: "UTC", min_doc_count: 0 } } },
+  });
+  const matched = liveDayCounts(response);
+  const available = [...matched.values()].reduce((sum, count) => sum + count, 0);
   const seen = new Set<string>();
   const recs: Rec[] = [];
-  for (const r of hits.map(parseRecord)) {
-    if (r !== null && usable(r) && !seen.has(r.id)) {
-      seen.add(r.id);
-      recs.push(r);
-    } else if (r !== null) {
-      // A discarded hit matched the query but is not an alert the intake can carry: not matched.
-      const day = utcDate(r.micros);
-      const left = matched.get(day) ?? 0;
-      if (left > 0) {
+  let skipped = 0;
+  let read = 0;
+  let cursor: unknown[] | undefined;
+  for (let page = 1; ; page++) {
+    const hits = at(response, "hits", "hits");
+    if (!Array.isArray(hits)) throw new RunError("the indexer response is missing alert hits");
+    const next = at(hits.at(-1), "sort");
+    if (cursor !== undefined && JSON.stringify(next) === JSON.stringify(cursor)) throw new RunError("the indexer repeated the alert page cursor");
+    read += hits.length;
+    if (read > available || (hits.length === 0 && read < available)) throw new RunError("the indexer alert pages disagree with the window counts");
+    // Process the whole page so every discard already fetched is removed from its day bucket.
+    for (const hit of hits) {
+      const r = parseRecord(hit);
+      if (r !== null && usable(r) && !seen.has(r.id)) {
+        seen.add(r.id);
+        recs.push(r);
+      } else {
+        const micros = indexedMicros(hit) ?? r?.micros;
+        if (micros === undefined) throw new RunError("the indexer sent a discarded hit without a usable timestamp");
+        const day = utcDate(micros);
+        const left = matched.get(day) ?? 0;
+        if (left === 0) throw new RunError("the indexer alert pages disagree with the day counts");
         matched.set(day, left - 1);
-        total--;
+        skipped++;
       }
     }
+    if (recs.length >= o.cap || read === available) break;
+    if (page === MAX_LIVE_PAGES) throw new RunError(`live search reached the ${MAX_LIVE_PAGES}-page limit before filling the cap or exhausting matches`);
+    if (!Array.isArray(next) || next.length !== 3 || indexedMicros(hits.at(-1)) === null
+      || typeof next[1] !== "string" || typeof next[2] !== "string") throw new RunError("the indexer sent an invalid alert page cursor");
+    cursor = next;
+    response = await search(live, deps, { ...query, search_after: cursor });
   }
-  if (recs.length < hits.length) deps.stderr(`wazuh: skipped ${hits.length - recs.length} hit(s) that were duplicates or lacked a field the intake needs\n`);
+  if (skipped) deps.stderr(`wazuh: skipped ${skipped} hit(s) that were duplicates or lacked a field the intake needs\n`);
+  // Unread query matches remain in the histogram because their usability is unknown.
+  return { recs, matched, total: available - skipped };
+}
+
+/** Shares the same window and agent scope between alert and pipeline searches. */
+async function liveRun(o: Options, deps: Deps, live: Live): Promise<Obj> {
+  // Without an explicit end, preserve the current window from the floored clock to the rounded-up query end.
+  const base = o.windowEnd ?? BigInt(Math.floor(deps.now() / 1000)) * 1_000_000n;
+  const start = base - BigInt(o.lookbackHours) * 3_600_000_000n;
+  const end = o.windowEnd ?? ceilSecond(BigInt(deps.now()) * 1000n);
+  // NOTE: Wazuh indexes @timestamp in milliseconds. Round inward to keep the exact set of indexed instants.
+  const filters: unknown[] = [{ range: { "@timestamp": { gte: fmtMicros(floorMillisecond(start + 999n)), lte: fmtMicros(floorMillisecond(end)) } } }];
+  if (o.agents.size) filters.push({ terms: { "agent.name": [...o.agents] } });
+  const { recs, matched, total } = await liveMatches(o, deps, live, filters);
 
   let pipeline: Pipeline = { collector_ok: false, agents_reporting: 0, last_event_seen: null };
   try {
     const p = await search(live, deps, {
       size: 0,
-      query: { bool: { filter: [range(end)] } },
+      query: { bool: { filter: filters } },
       aggs: { agents: { cardinality: { field: "agent.name" } }, last: { max: { field: "@timestamp" } } },
     });
     const agents = int(at(p, "aggregations", "agents", "value"));

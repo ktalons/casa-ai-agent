@@ -89,9 +89,9 @@ bun /path/to/casa-ai-agent/intake/producers/wazuh.ts --replay /path/to/casa-ai-a
 bun /path/to/casa-ai-agent/intake/Validate.ts /tmp/casa-dry/intake.json
 ```
 
-In replay mode the window ends at the newest alert in the recording (or at `--window-end`),
-not at now, so old data validates. `--min-level`, `--include-rules`, `--cap` and `--lookback`
-apply exactly as they do live.
+In replay mode the window ends at the newest alert in the recording, rounded up to a whole
+second. `--window-end` overrides that default. `--min-level`, `--include-rules`, `--cap`,
+`--lookback` and `--agent` apply in replay and live mode.
 
 **Live run (after a lab ISC exists).** Nothing in this leg touches the lab; these are the steps
 for the day the lab wires CASA in. The producer talks HTTPS only, verifies the indexer's
@@ -105,6 +105,21 @@ export WAZUH_INDEXER_USER=<read-only-user>
 bun /path/to/casa-ai-agent/intake/producers/wazuh.ts --password-file <path-to-password-file> --ca-file <path-to-root-ca.pem> --include-rules <pack-rule-ids> --redact --out "<output-root>/intake/$(date -u +%F)-intake.json"
 bun /path/to/casa-ai-agent/intake/Validate.ts "<output-root>/intake/$(date -u +%F)-intake.json"
 ```
+
+For a past session, pass `--window-end <instant>` in ISO 8601 format and set `--lookback` to
+the session length. The live query and pipeline use the same inclusive window. The intake
+keeps the supplied instant's precision. The query uses the whole milliseconds inside that
+window because Wazuh indexes `@timestamp` in milliseconds.
+
+Use `--agent corpdc01 --agent corpws07` to limit either mode to named agents. Names are
+matched exactly and are case-sensitive. The filter applies to detections, day counts and
+pipeline activity. Replay still takes its default window end from the entire recording.
+
+Live searches use `search_after` with `@timestamp` descending, then `_index` and `_id`
+ascending. The indexer must allow sorting on `_id`. Each page requests twice `--cap`, up to
+10,000 hits. The producer requests up to 16 alert pages. It fails without writing an intake
+if another page is needed to fill the cap or exhaust matches. Day counts subtract duplicates
+and unusable hits seen on every fetched page.
 
 The validator prints the intake's SHA-256 under its tick line. A brief records that value as
 `intake.sha256`, and the lint reports a brief whose recorded hash is not the file's, so a brief
