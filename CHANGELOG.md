@@ -15,6 +15,16 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
   rubric, authoring 135/135 and 98/99. Both lost held-out points are on `empty-window.v3`, which
   scored 8/8 on three reruns of this tree and on three runs of the tree before it.
 
+### Fixed
+
+- The Wazuh producer checks percent-encoding and short, wrapped, and nested base64 for
+  private values and indexer credentials. It keeps global IPv6 addresses with dotted tails,
+  assigns aliases in first-sight order across address forms, and zeroes learned Sysmon
+  GUID first fields only in GUID form.
+- The Wazuh producer reads up to four encoding layers and checks the fourth as plain text.
+  Redaction and live credential checks share one decoding work ceiling based on all output
+  strings and keys. A refusal writes nothing.
+
 ## 5.2.0 (2026-11-22)
 
 ### Added
