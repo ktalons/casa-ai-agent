@@ -121,8 +121,8 @@ private survives, the producer writes nothing and names the field.
 `--redact` supplements an output root outside any public tree. It rewrites plain addresses,
 reverse-lookup names, and private tails in IPv4-mapped and NAT64 addresses. The final check
 reads percent-encoding and base64 runs of at least eight
-characters, including runs split by spaces, tabs, or line breaks. It reads base64 text as
-UTF-8, UTF-16LE, and UTF-16BE. It refuses an encoded private address, unmapped account SID,
+characters, including runs split by spaces, tabs, or line breaks. It reads the bytes behind
+base64 and percent-encoding as UTF-8, UTF-16LE, and UTF-16BE. It refuses an encoded private address, unmapped account SID,
 or whole token matching a learned Sysmon GUID first field. The live credential check uses the same
 reader for the indexer password and Basic token. The reader decodes up to four layers and
 checks the fourth layer as plain text. All string values, object keys, and their decoded
@@ -130,8 +130,7 @@ views share one work ceiling. The ceiling is 1024 work units per UTF-16 code uni
 output strings and keys before decoding, with a floor of 16,777,216 work units. A refusal
 writes nothing.
 
-The reader does not decode a fifth layer, hex, compressed text, percent-encoded UTF-16, or
-IIS `%u` escapes. A base64 run glued to a prefix that decodes to a digit immediately before
+The reader does not decode a fifth layer, hex, compressed text, or IIS `%u` escapes. A base64 run glued to a prefix that decodes to a digit immediately before
 an address can hide that address even after realignment. A single base64-alphabet run over
 2 MiB after whitespace removal is outside the decode limit. Redaction refuses that run.
 The live credential check without `--redact` skips decoding it and refuses only if it finds
