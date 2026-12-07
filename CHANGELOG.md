@@ -20,7 +20,7 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
 - The Wazuh producer checks percent-encoding and short, wrapped, and nested base64 for
   private values and indexer credentials. It keeps global IPv6 addresses with dotted tails,
   assigns aliases in first-sight order across address forms, and zeroes learned Sysmon
-  GUID first fields only in GUID form.
+  GUID first fields wherever they appear as whole eight-hex-digit tokens.
 - The Wazuh producer reads up to four encoding layers and checks the fourth as plain text.
   Redaction and live credential checks share one decoding work ceiling based on all output
   strings and keys. A refusal writes nothing.

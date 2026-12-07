@@ -112,16 +112,18 @@ always names the exact intake it was written from.
 
 `--redact` applies the lab's own mapping before anything is written: private IPv4 addresses
 become `192.0.2.n` and private IPv6 addresses `2001:db8::n` in order of first sight, account
-SIDs become `S-1-5-21-0-0-n`, the machine-derived first field of each Sysmon GUID becomes
-zeros, and each `--alias <host>=<alias>` is applied as a whole word. If anything private
-survives, the producer writes nothing and names the field.
+SIDs become `S-1-5-21-0-0-n`, and each `--alias <host>=<alias>` is applied as a whole word.
+The producer learns machine-derived first fields from typed Sysmon process and parent process
+GUIDs. It zeroes each learned value wherever it appears as an eight-hex-digit token bounded by
+the start or end of the string or by characters other than ASCII letters and digits. If anything
+private survives, the producer writes nothing and names the field.
 
 `--redact` supplements an output root outside any public tree. It rewrites plain addresses,
 reverse-lookup names, and private tails in IPv4-mapped and NAT64 addresses. The final check
 reads percent-encoding and base64 runs of at least eight
 characters, including runs split by spaces, tabs, or line breaks. It reads base64 text as
 UTF-8, UTF-16LE, and UTF-16BE. It refuses an encoded private address, unmapped account SID,
-or learned Sysmon GUID first field in GUID form. The live credential check uses the same
+or whole token matching a learned Sysmon GUID first field. The live credential check uses the same
 reader for the indexer password and Basic token. The reader decodes up to four layers and
 checks the fourth layer as plain text. All string values, object keys, and their decoded
 views share one work ceiling. The ceiling is 1024 work units per UTF-16 code unit in the

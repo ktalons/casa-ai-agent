@@ -98,7 +98,7 @@ const BLOB_SPACE = /[ \t\r\n]+/g;
 const PERCENT_RUN = /(?:%[0-9a-f]{2})+/gi;
 const UTF16_BE = new TextDecoder("utf-16be", { ignoreBOM: true });
 const SID = /(S-1-5-21-)(\d+)-(\d+)-(\d+)(?!\d)/gi;
-const GUID_FIRST = /(?<![0-9a-z])[0-9a-f]{8}(?=-[0-9a-f]{4}-)/gi;
+const GUID_FIRST = /(?<![0-9a-z])[0-9a-f]{8}(?![0-9a-z])/gi;
 const GUID_TYPED = /^\{([0-9a-f]{8})(?=-[0-9a-f]{4}-)/i;
 // An alias begins and ends with a letter g to z, so text beside it never reads as part of an address.
 const ALIAS_EDGES = /^[g-z](?:.*[g-z])?$/i;
@@ -635,7 +635,11 @@ function inGlobal(s: string, at: number, end: number): boolean {
 
 /** Explains which kind of private value remains without quoting it. */
 function plainLeftover(s: string, guidPrefixes: Set<string>): string | null {
-  // Every private-value pattern requires punctuation that most decoded views lack.
+  // SECURITY: a decoded GUID first field can stand alone without punctuation.
+  if (guidPrefixes.size) {
+    for (const [first] of s.matchAll(GUID_FIRST)) if (guidPrefixes.has(first.toLowerCase())) return "a Sysmon GUID first field";
+  }
+  // The address and SID patterns require punctuation that most decoded views lack.
   if (!/[.:-]/.test(s)) return null;
   for (const m of s.matchAll(V4_ARPA)) {
     const fwd = reversed(m[1]);
@@ -657,9 +661,6 @@ function plainLeftover(s: string, guidPrefixes: Set<string>): string | null {
     if (v4Value(m[1]) !== null && !inGlobal(masked, m.index, m.index + m[0].length)) return "a private IPv4 address";
   }
   for (const m of s.matchAll(SID)) if (!(m[2] === "0" && m[3] === "0")) return "an account SID";
-  if (guidPrefixes.size) {
-    for (const [first] of s.matchAll(GUID_FIRST)) if (guidPrefixes.has(first.toLowerCase())) return "a Sysmon GUID first field";
-  }
   if (V6_PRIVATE_ADDR.test(s)) return "a private IPv6 address";
   for (const [run] of s.matchAll(HEX_COLONS)) {
     if (!V6_GLUED.test(run)) continue;
@@ -821,7 +822,7 @@ function rewriteIntake(doc: Obj, aliases: [string, string][]): { out: Obj; prefi
   // Reserve by value, so an expanded or zero-padded spelling of 2001:db8::n keeps its number too.
   for (const m of json.matchAll(/[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}/gi)) reserve6(v6Value(m[0]));
   for (const m of json.matchAll(/S-1-5-21-0-0-(\d+)(?!\d)/gi)) taken.sid.add(Number(m[1]));
-  // Only a typed Sysmon GUID field teaches a prefix, so free text cannot get one zeroed.
+  // SECURITY: learn prefixes from typed Sysmon GUID fields so free text cannot teach them.
   const prefixes = new Set<string>();
   for (const d of (doc.detections as Obj[]) ?? []) {
     for (const group of Object.values(obj(d.sysmon) ?? {})) {

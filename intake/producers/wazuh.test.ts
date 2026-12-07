@@ -792,11 +792,33 @@ describe("redaction depth", () => {
     expect(r.err).not.toContain(encoded);
   });
 
-  test("redact guid shape: changes complete and truncated GUIDs, leaving other tokens intact", async () => {
+  test("redact guid shape: zeroes whole learned tokens and refuses encoded copies", async () => {
     const filename = "789abcde-corp01.log";
-    const { r, desc } = await redactOne(`${PROCESS_GUID} fedcba98-0002- ${filename} ${base64(filename)}`, [], GUID_DATA);
-    expect(r.code).toBe(0);
-    expect(desc).toBe(`{00000000-0001-6650-1c00-000000001d00} 00000000-0002- ${filename} ${base64(filename)}`);
+    const cases = [
+      [PROCESS_GUID, "{00000000-0001-6650-1c00-000000001d00}"],
+      ["{789abcde-00", "{00000000-00"],
+      ["789abcde-", "00000000-"],
+      [filename, "00000000-corp01.log"],
+      ["id 789abcde end", "id 00000000 end"],
+      ["id FEDCBA98 end", "id 00000000 end"],
+      ["0123abcd-corp01.log", "0123abcd-corp01.log"],
+      ["x789abcde", "x789abcde"],
+      ["789abcde1", "789abcde1"],
+    ];
+    for (const [input, expected] of cases) {
+      const { desc } = await redactOne(input, [], GUID_DATA);
+      expect(desc).toBe(expected);
+    }
+    for (const input of [filename, "789abcde"]) {
+      const encoded = base64(input);
+      const { r, out } = await redactOne(encoded, [], GUID_DATA);
+      expect(r.code).toBe(1);
+      expect(existsSync(out)).toBe(false);
+      expect(r.out).toBe("");
+      expect(r.err).toContain("detections[0].description: a Sysmon GUID first field inside encoded text");
+      expect(r.err).not.toContain("789abcde");
+      expect(r.err).not.toContain(encoded);
+    }
   });
 
   test("redact dotted tail: leaves global IPv6 and still aliases mapped and NAT64 tails", async () => {
