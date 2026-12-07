@@ -5,6 +5,13 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
 
 ## Unreleased
 
+### Added
+
+- The Wazuh producer accepts `--window-end` in live mode and repeatable `--agent` filters in
+  live mode and replay. The filters apply to detections, day counts and pipeline activity.
+- Live Wazuh searches use `search_after` to replace discarded hits. The producer refuses the
+  run if it needs more than 16 alert pages to fill the cap or exhaust matches.
+
 ### Changed
 
 - The standards now say what a truncated input hides: when the activity started, how far it
