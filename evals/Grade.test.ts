@@ -9,7 +9,7 @@
 import { test, expect } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { assertExpected, gradeMachine, mergeRubric, type Expected } from "./lib/grade.ts";
+import { assertExpected, gradeMachine, mergeRubric, truthProblems, type Expected } from "./lib/grade.ts";
 import { formatSummary, loadSets, summarize, type FixtureSets, type StoredGrade } from "./lib/sets.ts";
 import { lint } from "./lib/extract.ts";
 
@@ -232,4 +232,178 @@ test("verbatim: a passing rubric item whose quote is not in the brief is failed 
   expect([failed.pass, failed.quote]).toEqual([false, "no such statement"]);
   // Without the brief (older callers) the merge takes the verdict as given.
   expect(mergeRubric(expected, { rubric: ids.map((id) => item(id, "spliced text")) }).every((r) => r.pass)).toBe(true);
+});
+
+// *--- Session scoring: ground truth outside the plugin (ISC-141, 142, 143, 146) ---*
+
+/** A scratch folder holding a session's intake and ground truth, as a lab run would have them. */
+async function session(name: string, edit: (e: Expected) => unknown = (e) => e): Promise<{ dir: string; intake: string; expected: string; cleanup: () => void }> {
+  const { mkdtempSync, realpathSync, writeFileSync: write, copyFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "casa-session-")));
+  const intake = join(dir, "session.intake.json");
+  const expected = join(dir, "session.expected.json");
+  copyFileSync(join(ROOT, "intake/fixtures/brute-force-dc-chain.intake.json"), intake);
+  write(expected, `${JSON.stringify(edit({ ...json("intake/fixtures/brute-force-dc-chain.expected.json"), fixture: name }), null, 2)}\n`);
+  return { dir, intake, expected, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+const GRADE = join(ROOT, "evals/Grade.ts");
+const GOOD_BRIEF = join(ROOT, "evals/samples/brute-force-dc-chain.good.brief.md");
+
+test("session: the pre-run check passes a good ground truth, prints its hash and writes nothing", async () => {
+  const { createHash } = await import("node:crypto");
+  const s = await session("lab-session-one");
+  try {
+    const r = Bun.spawnSync(["bun", GRADE, "--check", "--expected", s.expected, "--intake", s.intake], { cwd: s.dir });
+    expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+    const out = r.stdout.toString();
+    expect(out).toContain("lab-session-one");
+    expect(out).toContain(`sha256 ${createHash("sha256").update(readFileSync(s.expected)).digest("hex")}`);
+    expect(readdirSync(s.dir).sort()).toEqual(["session.expected.json", "session.intake.json"]);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("session: the pre-run check names an untraced host, an untraced rule and a bad shape", async () => {
+  const stranger = await session("lab-session-one", (e) => ({ ...e, must_cite: { ...e.must_cite, hosts: [...e.must_cite.hosts, "corpws99"], rule_ids: [...e.must_cite.rule_ids, "999999"] } }));
+  const shape = await session("lab-session-one", (e) => ({ ...e, confidence: "Critical" }));
+  try {
+    const r = Bun.spawnSync(["bun", GRADE, "--check", "--expected", stranger.expected, "--intake", stranger.intake], { cwd: stranger.dir });
+    expect(r.exitCode).toBe(1);
+    expect(r.stdout.toString()).toContain("corpws99");
+    expect(r.stdout.toString()).toContain("999999");
+    const bad = Bun.spawnSync(["bun", GRADE, "--check", "--expected", shape.expected, "--intake", shape.intake], { cwd: shape.dir });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.stderr.toString()).toContain("confidence");
+    // The check needs both files and takes no brief.
+    expect(Bun.spawnSync(["bun", GRADE, "--check", "--expected", shape.expected]).exitCode).toBe(2);
+  } finally {
+    stranger.cleanup();
+    shape.cleanup();
+  }
+});
+
+test("session: a ground truth name is a plain lower-case hyphenated name", async () => {
+  const e = json("intake/fixtures/quiet-day.expected.json");
+  for (const fixture of ["../x", "a/b", "Lab-Session", "lab_session", "", "-lab", 7]) expect(() => assertExpected({ ...e, fixture }), String(fixture)).toThrow(/fixture/);
+  expect(() => assertExpected({ ...e, fixture: "lab-session-2026-12-30" })).not.toThrow();
+
+  // Through the CLI: a name that walks out of the results folder writes nothing anywhere.
+  const s = await session("../escaped");
+  try {
+    const r = Bun.spawnSync(["bun", GRADE, "--brief", GOOD_BRIEF, "--expected", s.expected, "--intake", s.intake, "--out", join(s.dir, "results"), "--json"], { cwd: s.dir });
+    expect(r.exitCode).not.toBe(0);
+    expect(readdirSync(s.dir).sort()).toEqual(["session.expected.json", "session.intake.json"]);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("session: a listed fixture's name is refused outside the fixture folder, and a session grade stays out of both sets", async () => {
+  const taken = await session("brute-force-dc-chain");
+  const s = await session("lab-session-one");
+  try {
+    // A copy of a fixture's truth kept elsewhere would file a lab grade under that fixture's set.
+    for (const mode of [["--brief", GOOD_BRIEF], ["--check"]]) {
+      const r = Bun.spawnSync(["bun", GRADE, ...mode, "--expected", taken.expected, "--intake", join(ROOT, "intake/fixtures/brute-force-dc-chain.intake.json"), "--out", join(taken.dir, "results")], { cwd: taken.dir });
+      expect([mode[0], r.exitCode]).toEqual([mode[0], 2]);
+      expect(r.stderr.toString()).toContain("is the name of a CASA fixture");
+    }
+    expect(readdirSync(taken.dir).sort()).toEqual(["session.expected.json", "session.intake.json"]);
+
+    const out = join(s.dir, "results");
+    const fixtureArgs = ["--brief", GOOD_BRIEF, "--expected", join(ROOT, "intake/fixtures/brute-force-dc-chain.expected.json"), "--intake", join(ROOT, "intake/fixtures/brute-force-dc-chain.intake.json"), "--out", out, "--json"];
+    expect(Bun.spawnSync(["bun", GRADE, ...fixtureArgs]).exitCode).toBe(0);
+    const summary = () => JSON.parse(Bun.spawnSync(["bun", GRADE, "--summary", "--out", out, "--json"]).stdout.toString());
+    const before = summary();
+    const grade = JSON.parse(Bun.spawnSync(["bun", GRADE, "--brief", GOOD_BRIEF, "--expected", s.expected, "--intake", s.intake, "--out", out, "--json"]).stdout.toString());
+    expect([grade.fixture, grade.set]).toEqual(["lab-session-one", "unlisted"]);
+    expect(grade.path.startsWith(join(out, "lab-session-one"))).toBe(true);
+    const after = summary();
+    expect(after.sets.authoring).toEqual(before.sets.authoring);
+    expect(after.sets["held-out"]).toEqual(before.sets["held-out"]);
+    expect(after.sets.unlisted.variants).toBe(1);
+  } finally {
+    taken.cleanup();
+    s.cleanup();
+  }
+});
+
+// *--- Session scoring: review findings of 2026-12-30 ---*
+
+test("session: the pre-run check refuses each ground truth no brief could meet, and passes the sound ones", async () => {
+  type Edit = (e: Expected) => unknown;
+  const cite = (k: "hosts" | "rule_ids" | "attack", v: unknown): Edit => (e) => ({ ...e, must_cite: { ...e.must_cite, [k]: [...e.must_cite[k], v] } });
+  const refused: Array<[string, Edit, RegExp]> = [
+    ["a host of a shape the lint does not read", cite("hosts", "dcprimary"), /host dcprimary: must_cite names it/],
+    ["a rule ID that is a word", cite("rule_ids", "brute-force"), /rule_id brute-force: must_cite names it/],
+    ["a four-digit rule ID the intake lacks", cite("rule_ids", "5710"), /rule_id 5710: must_cite names it/],
+    ["a technique in neither the intake nor the reference table", cite("attack", "T9999"), /attack T9999: must_cite names it/],
+    ["a host both required and forbidden", (e) => ({ ...e, must_not_cite: { ...e.must_not_cite, hosts: [e.must_cite.hosts[0]] } }), /listed in both must_cite and must_not_cite/],
+    ["rule IDs written as numbers", (e) => ({ ...e, must_cite: { ...e.must_cite, rule_ids: e.must_cite.rule_ids.map(Number) } }), /must_cite\.rule_ids must be a list of strings/],
+    ["a fractional thread count", (e) => ({ ...e, thread_count: { min: 0.2, max: 0.8 } }), /thread_count/],
+    ["must_not_cite null", (e) => ({ ...e, must_not_cite: null }), /must_not_cite\.rule_ids must be a list of strings or "\*"/],
+    ["a forbidden host given as a string", (e) => ({ ...e, must_not_cite: { ...e.must_not_cite, hosts: "corpdc01" } }), /must_not_cite\.hosts must be a list of strings or "\*"/],
+    ["must_cite without hosts", (e) => ({ ...e, must_cite: { rule_ids: e.must_cite.rule_ids, attack: e.must_cite.attack } }), /must_cite\.hosts must be a list of strings/],
+    ["a rubric item without text", (e) => ({ ...e, must_identify: [{ id: "x" }] }), /must_identify must be a list of \{ id, text \}/],
+  ];
+  const sound: Array<[string, Edit]> = [
+    ["a must_not line that names the thing a brief must not claim", (e) => ({ ...e, must_not: [...e.must_not, { id: "no-ws99", text: "Does not claim corpws99 was compromised." }] })],
+    ["a technique from the reference table that the intake does not carry", cite("attack", "T1486")],
+  ];
+  for (const [what, edit, message] of refused) {
+    const s = await session("lab-session-one", edit);
+    try {
+      const r = Bun.spawnSync(["bun", GRADE, "--check", "--expected", s.expected, "--intake", s.intake], { cwd: s.dir });
+      expect([what, r.exitCode]).toEqual([what, 1]);
+      expect(r.stdout.toString() + r.stderr.toString(), what).toMatch(message);
+      expect(r.stderr.toString(), what).not.toContain("TypeError");
+    } finally {
+      s.cleanup();
+    }
+  }
+  for (const [what, edit] of sound) {
+    const s = await session("lab-session-one", edit);
+    try {
+      expect([what, Bun.spawnSync(["bun", GRADE, "--check", "--expected", s.expected, "--intake", s.intake], { cwd: s.dir }).exitCode]).toEqual([what, 0]);
+    } finally {
+      s.cleanup();
+    }
+  }
+});
+
+// The check must never fail a truth that grades clean: every shipped truth is a known-good one.
+for (const f of FIXTURES) {
+  test(`session: the pre-run check passes the shipped ground truth of ${f} on each intake variant`, () => {
+    const e = json(`intake/fixtures/${f}.expected.json`) as Expected;
+    for (const v of readdirSync(join(ROOT, "intake/fixtures")).filter((n) => n.startsWith(`${f}.`) && n.endsWith(".intake.json"))) expect([v, truthProblems(e, json(`intake/fixtures/${v}`))]).toEqual([v, []]);
+  });
+}
+
+test("session: two sessions whose intakes share a file name each keep a summary row, and a merge with no --out lands beside its rubric", async () => {
+  const { writeFileSync: write, mkdirSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const one = await session("lab-session-one");
+  const two = await session("lab-session-two");
+  try {
+    const out = join(one.dir, "root", "evals", "results");
+    const grades = [one, two].map((s) => JSON.parse(Bun.spawnSync(["bun", GRADE, "--brief", GOOD_BRIEF, "--expected", s.expected, "--intake", s.intake, "--out", out, "--json"], { cwd: s.dir }).stdout.toString()));
+    const summary = JSON.parse(Bun.spawnSync(["bun", GRADE, "--summary", "--out", out, "--json"]).stdout.toString());
+    expect(summary.sets.unlisted.variants).toBe(2);
+    expect(summary.rows.map((r: { variant: string }) => r.variant)).toEqual(["lab-session-one (session)", "lab-session-two (session)"]);
+
+    // The skill's merge line names no --out. Run from another folder, it must still land in the
+    // output root's results folder, where the first grade and the rubric already are.
+    const elsewhere = join(one.dir, "cwd");
+    mkdirSync(elsewhere);
+    const rubric = join(dirname(grades[0].path), "x.rubric.json");
+    write(rubric, JSON.stringify({ rubric: [] }));
+    const merged = JSON.parse(Bun.spawnSync(["bun", GRADE, "--brief", GOOD_BRIEF, "--expected", one.expected, "--intake", one.intake, "--rubric", rubric, "--json"], { cwd: elsewhere }).stdout.toString());
+    expect(dirname(merged.path)).toBe(join(out, "lab-session-one"));
+    expect(readdirSync(elsewhere)).toEqual([]);
+  } finally {
+    one.cleanup();
+    two.cleanup();
+  }
 });

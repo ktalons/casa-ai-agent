@@ -56,7 +56,7 @@ bun intake/Validate.ts intake.json
 | Command | What it does |
 |---|---|
 | `/casa:investigate <intake.json \| question>` | Runs an investigation and writes one brief |
-| `/casa:evaluate <fixture>` | Grades a brief against a fixture's ground truth |
+| `/casa:evaluate <fixture>` | Grades a brief against a fixture's ground truth, or against one written for a session |
 | `/casa:learn` | Reviews lesson candidates and keeps the ones the analyst approves |
 
 </details>
