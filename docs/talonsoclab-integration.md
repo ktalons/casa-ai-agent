@@ -130,8 +130,9 @@ become `192.0.2.n` and private IPv6 addresses `2001:db8::n` in order of first si
 SIDs become `S-1-5-21-0-0-n`, and each `--alias <host>=<alias>` is applied as a whole word.
 The producer learns machine-derived first fields from typed Sysmon process and parent process
 GUIDs. It zeroes each learned value wherever it appears as an eight-hex-digit token bounded by
-the start or end of the string or by characters other than ASCII letters and digits. If anything
-private survives, the producer writes nothing and names the field.
+the start or end of the string or by characters other than ASCII letters and digits. If the
+final check finds a private value in a form it reads, the producer writes nothing and names the
+field. The forms it does not read are listed below.
 
 `--redact` supplements an output root outside any public tree. It rewrites plain addresses,
 reverse-lookup names, and private tails in IPv4-mapped and NAT64 addresses. The final check
@@ -146,7 +147,8 @@ output strings and keys before decoding, with a floor of 16,777,216 work units. 
 writes nothing.
 
 The reader does not decode a fifth layer, hex, compressed text, or IIS `%u` escapes. A base64 run glued to a prefix that decodes to a digit immediately before
-an address can hide that address even after realignment. A single base64-alphabet run over
+an address can hide that address even after realignment. So can a word beside a base64 run that
+is split by whitespace: joining the parts glues the word to the run. A single base64-alphabet run over
 2 MiB after whitespace removal is outside the decode limit. Redaction refuses that run.
 The live credential check without `--redact` skips decoding it and refuses only if it finds
 a credential or exceeds the work ceiling. 6to4-style embedded addresses are outside redaction

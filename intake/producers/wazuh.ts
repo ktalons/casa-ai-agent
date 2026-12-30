@@ -689,8 +689,10 @@ function* base64Runs(s: string, changed?: Span[]): Generator<string> {
   let next = 0;
   const overlaps = (start: number, end: number): boolean => {
     if (!changed) return true;
-    while (next < changed.length && changed[next][1] <= start) next++;
-    return next < changed.length && changed[next][0] < end;
+    // Touching counts: a run that starts where a decoded span ends was glued to that span's
+    // escape digits in the raw text, so this view is the only one that shows it whole.
+    while (next < changed.length && changed[next][1] < start) next++;
+    return next < changed.length && changed[next][0] <= end;
   };
   for (const block of s.matchAll(BLOB_BLOCK)) {
     const raw = block[0].trim();

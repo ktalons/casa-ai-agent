@@ -991,6 +991,23 @@ describe("redaction depth", () => {
     expect(r.err).not.toContain(encoded);
   });
 
+  // A base64 run can begin exactly where a percent-decoded span ends. In the raw text the escape's
+  // digits glue to the run; only the decoded view shows it clean, so that view must read it.
+  test.each([
+    ["a double-encoded character", (run: string) => `user%2540${run}`],
+    ["a double-encoded NUL", (run: string) => `x%2500${run}`],
+    ["double-encoded brackets on both sides", (run: string) => `x%255B${run}%255D`],
+    ["an escape, then a word glued to the run", (run: string) => `a%20xxx${run}%20b`],
+  ])("redact depth: refuses base64 that starts where %s ends", async (_name, wrap) => {
+    for (const [value, run] of [[v4, base64(v4)], [v4, base64(`${v4} logged on to the server`)], [sid, base64(sid)]]) {
+      const { r, out } = await redactOne(wrap(run));
+      expect([run, r.code]).toEqual([run, 1]);
+      expect(existsSync(out)).toBe(false);
+      expect(r.err).toContain("detections[0].description");
+      expect(r.err).not.toContain(value);
+    }
+  });
+
   test.each([
     ["process GUID in percent-encoding", PROCESS_GUID, percent(PROCESS_GUID)],
     ["parent GUID in nested wrapped UTF-16BE base64", PARENT_GUID, (base64(bigEndian(PARENT_GUID).toString("base64")).match(/.{1,29}/g) ?? []).join(" \n")],
