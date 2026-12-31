@@ -1,13 +1,14 @@
 ---
 name: evaluate
-description: Grade a CASA brief against a fixture's ground truth. Runs the deterministic grader (lint, status, thread count, confidence, citations, option kinds), then the evaluator agent for the rubric items, and merges both into one casa.grade/v1 record under evals/results/.
-argument-hint: <fixture> [--brief <path>]
+description: Grade a CASA brief against ground truth, a fixture's or a session's own. Runs the deterministic grader (lint, status, thread count, confidence, citations, option kinds), then the evaluator agent for the rubric items, and merges both into one casa.grade/v1 record under evals/results/.
+argument-hint: <fixture> [--brief <path>] | --intake <path> --expected <path> --brief <path>
 ---
 
 # /casa:evaluate
 
-Grades one brief against one fixture. The deterministic half is the gate; the rubric half is
-advisory and comes from `casa:evaluator`. Nothing here edits a brief.
+Grades one brief against one ground truth file: a fixture's, or one an analyst wrote for a
+session of their own. The deterministic half is the gate; the rubric half is advisory and comes
+from `casa:evaluator`. Nothing here edits a brief.
 
 ## Steps
 
@@ -22,6 +23,13 @@ advisory and comes from `casa:evaluator`. Nothing here edits a brief.
    Find files with the Glob tool (it returns newest first), not with `ls`, `find` or `cat`:
    those are not allowlisted and the call is refused. If any of the three is missing, say
    so and stop.
+
+   **A session outside the fixture set.** When `--intake` and `--expected` are both given, they
+   are the intake and the ground truth, used exactly as given, and no fixture is looked up. In
+   the session form `--brief` is required: the brief is never guessed from a folder. The results
+   folder `evals/results/<fixture>/` is then named by the `fixture` value inside the expected
+   file; take it from the `path` the grader prints. If one of the three paths is missing or
+   does not exist, say so and stop.
 2. **Machine grade.** Run, as a single Bash command:
 
    ```bash

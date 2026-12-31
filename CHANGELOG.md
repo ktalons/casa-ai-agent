@@ -11,6 +11,11 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
   live mode and replay. The filters apply to detections, day counts and pipeline activity.
 - Live Wazuh searches use `search_after` to replace discarded hits. The producer refuses the
   run if it needs more than 16 alert pages to fill the cap or exhaust matches.
+- `/casa:evaluate --intake <path> --expected <path> --brief <path>` scores a brief against
+  ground truth written for a session, with all three files outside the plugin. Session grades
+  are filed as `unlisted`, apart from the fixture sets.
+- `bun evals/Grade.ts --check --expected <path> --intake <path>` checks a ground truth file
+  before any brief exists and prints its SHA-256. It writes nothing.
 
 ### Changed
 
@@ -24,6 +29,11 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
 
 ### Fixed
 
+- The grader refuses a ground truth whose name is not a plain lower-case hyphenated name, and
+  one that takes a CASA fixture's name from outside the fixture folder. A misshapen list in a
+  ground truth now fails with its reason before grading.
+- A rubric merge run without `--out` writes the merged grade beside the rubric, so a run that
+  graded into an output root keeps one results folder.
 - The Wazuh producer checks percent-encoding and short, wrapped, and nested base64 for
   private values and indexer credentials, reading the bytes behind both as UTF-8, UTF-16LE
   and UTF-16BE. It keeps global IPv6 addresses with dotted tails,

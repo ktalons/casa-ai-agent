@@ -555,3 +555,17 @@ test("em dash: no skill, agent, card, template or reference prose contains one",
   expect(files.filter((rel) => read(rel).includes("—"))).toEqual([]);
   expect(files.length).toBeGreaterThan(20);
 });
+
+// *--- ISC-140: evaluate grades a session outside the fixture set ---*
+
+test("session scoring: evaluate takes an intake and a ground truth by path, with the brief named and no fixture lookup", () => {
+  const skill = read(join("skills", "evaluate", "SKILL.md"));
+  const flat = skill.replace(/\s+/g, " ");
+  expect(skill).toMatch(/^argument-hint: .*<fixture> \[--brief <path>\].*--intake <path> --expected <path> --brief <path>/m);
+  const s = sentences(flat);
+  expect(s.some((x) => x.includes("`--intake`") && x.includes("`--expected`") && /no fixture is looked up/.test(x))).toBe(true);
+  expect(s.some((x) => x.includes("`--brief`") && /required/.test(x) && /session/.test(x))).toBe(true);
+  // The fixture form resolves as it did.
+  expect(flat).toContain("Intake: `${CLAUDE_PLUGIN_ROOT}/intake/fixtures/<fixture>.intake.json`.");
+  expect(flat).toContain("`${CLAUDE_PLUGIN_ROOT}/intake/fixtures/<base>.expected.json`");
+});

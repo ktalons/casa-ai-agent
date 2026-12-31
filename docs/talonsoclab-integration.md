@@ -175,9 +175,9 @@ bun /path/to/casa-ai-agent/evals/Lint.ts --brief <output-root>/briefs/$(date -u 
 
 The brief is `briefs/<date>.brief.md` (the producer's `<date>-intake.json` name is used as is,
 without doubling the date). The lint must come back clean: every rule ID, host, technique,
-CSF ID and address in the brief traces to the intake or a reference table. There is no ground
-truth for a live intake, so `/casa:evaluate` does not apply; read the brief against your own
-reading of the alerts. Interactive use is the same without `-p`: start `claude` in the lab
+CSF ID and address in the brief traces to the intake or a reference table. A live intake has
+no ground truth unless you write one. Without one, read the brief against your own reading of
+the alerts; with one, score the brief as "Score a session brief" below describes. Interactive use is the same without `-p`: start `claude` in the lab
 root and type the slash command.
 
 What CASA writes, all under the output root except the last (with the option empty, that is
@@ -188,8 +188,55 @@ the lab checkout, where the install script gitignores these paths):
 | `briefs/<date>.brief.md` | the Overseer (main thread) | one `casa.brief/v1` block plus the readable brief |
 | `detections/proposed/<run_id>-<thread>.*` | `casa:detection-engineer` | Sigma and Wazuh drafts for a supported finding at Medium or above; `<run_id>` is the brief name plus `-r<N>`, new for every run, so a second run never overwrites the first run's drafts |
 | `learn/pending/<run_id>.md` | the Overseer | one LEARN candidate per run with findings |
-| `evals/results/` | `casa:evaluator`, fixtures only | grades and rubric files |
+| `evals/results/<name>/` | `/casa:evaluate` | grade and rubric files, for a fixture or a scored session |
 | `detections/accepted/` | you, by hand | the rules you tested and kept (tracked) |
+
+### Score a session brief
+
+When a session has a known answer (a purple-team run, a replayed incident), write the answer
+down before the investigation and let `/casa:evaluate` score the brief against it. The ground
+truth is one JSON file in the `casa.expected/v1` shape the fixtures use; any
+`intake/fixtures/*.expected.json` in the CASA checkout is a worked example. Keep it outside
+every tracked public path, beside the intake. Every key below is required; use an empty list
+where nothing applies.
+
+| Field | What it holds | How it is graded |
+|---|---|---|
+| `schema` | `casa.expected/v1` | not graded |
+| `fixture` | the session's name: lower-case words joined by hyphens, not the name of a CASA fixture | names the results folder |
+| `status` | `findings` or `quiet` | equals the brief's status |
+| `thread_count` | `min` and `max`, whole numbers | the brief's thread count falls inside |
+| `confidence` | `High`, `Medium`, `Low`, or `null` for a quiet window | equals the brief's overall level; `null` expects a coverage statement |
+| `must_cite` | `rule_ids`, `hosts`, `attack`, each a list of strings | each one appears in the brief |
+| `must_not_cite` | the same three, each a list of strings or `"*"` | none of a list appears; `"*"` allows only the intake's own values of that kind |
+| `must_not_cite.ip_literals` | `true` or `false` | when `true`, no address appears that the intake does not hold |
+| `csf_functions` | NIST CSF functions such as `DE` and `RS` | each has a row in the brief |
+| `forbid_option_kinds` | option kinds such as `contain` | no option of that kind is offered |
+| `must_identify`, `must_not` | rubric items, each an `id` and one sentence | judged by `casa:evaluator` with a verbatim quote |
+
+1. Produce the intake for the session window (section 3), then write
+   `<session-dir>/<name>.expected.json`.
+2. Check the file before any brief exists, and keep the hash it prints:
+
+   ```bash
+   bun /path/to/casa-ai-agent/evals/Grade.ts --check --expected <session-dir>/<name>.expected.json --intake <intake>
+   ```
+
+   The check fails on a wrong shape, and on a ground truth no brief could meet: a required
+   host or rule ID the intake does not hold, a required technique that is in neither the intake
+   nor CASA's ATT&CK table, or a value both required and forbidden. The printed SHA-256 shows
+   later that the ground truth was not edited after the brief was read.
+3. Investigate as above, then score. All three paths are required:
+
+   ```bash
+   claude -p "/casa:evaluate --intake <intake> --expected <session-dir>/<name>.expected.json --brief <brief>" --permission-mode acceptEdits
+   ```
+
+The machine checks are the gate and the rubric is advisory, as for the fixtures. The merged
+grade lands in `evals/results/<name>/` under the output root.
+`bun /path/to/casa-ai-agent/evals/Grade.ts --summary --out <output-root>/evals/results` lists
+session grades as `unlisted`, one row per session name, apart from CASA's own fixture sets. A
+session score says nothing about those sets.
 
 ## 5. The daily loop
 

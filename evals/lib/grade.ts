@@ -9,7 +9,7 @@
 // *--- Imports ---*
 
 import { analyze, firstJsonBlock, KINDS, type Kind, type LintOptions, type LintResult } from "./extract.ts";
-import type { SetName } from "./sets.ts";
+import { NAME, type SetName } from "./sets.ts";
 
 // *--- Types ---*
 
@@ -57,13 +57,54 @@ export function assertExpected(e: unknown): asserts e is Expected {
   const o = e as Record<string, unknown>;
   for (const k of EXPECTED_KEYS) if (!(k in o)) throw new Error(`expected: missing key ${k}`);
   if (o.schema !== "casa.expected/v1") throw new Error("expected: schema must be casa.expected/v1");
+  // The name becomes a results folder, and a session's truth is a file the plugin did not ship.
+  if (typeof o.fixture !== "string" || !NAME.test(o.fixture)) throw new Error("expected: fixture must be a plain lower-case hyphenated name");
   if (o.status !== "findings" && o.status !== "quiet") throw new Error("expected: status must be findings|quiet");
   if (!(o.confidence === null || ["High", "Medium", "Low"].includes(o.confidence as string))) throw new Error("expected: confidence must be High|Medium|Low|null");
   const tc = o.thread_count as { min: number; max: number };
-  if (typeof tc?.min !== "number" || typeof tc?.max !== "number" || tc.min > tc.max) throw new Error("expected: thread_count min/max invalid");
+  if (!Number.isInteger(tc?.min) || !Number.isInteger(tc?.max) || tc.min < 0 || tc.min > tc.max) throw new Error("expected: thread_count min/max invalid");
+  // Every list the grader walks is checked here, so a misshapen truth fails with its reason
+  // before a run, never as a crash or a silently skipped check at grading time.
+  const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+  const cite = o.must_cite as Record<string, unknown> | null;
+  const forbid = o.must_not_cite as Record<string, unknown> | null;
+  for (const k of ["rule_ids", "hosts", "attack"]) {
+    if (!strings(cite?.[k])) throw new Error(`expected: must_cite.${k} must be a list of strings`);
+    if (!(forbid?.[k] === "*" || strings(forbid?.[k]))) throw new Error(`expected: must_not_cite.${k} must be a list of strings or "*"`);
+  }
+  if (typeof forbid?.ip_literals !== "boolean") throw new Error("expected: must_not_cite.ip_literals must be true or false");
+  for (const k of ["csf_functions", "forbid_option_kinds"]) if (!strings(o[k])) throw new Error(`expected: ${k} must be a list of strings`);
+  for (const k of ["must_identify", "must_not"]) {
+    const items = o[k];
+    if (!Array.isArray(items) || !items.every((r) => typeof r?.id === "string" && typeof r?.text === "string")) throw new Error(`expected: ${k} must be a list of { id, text }`);
+  }
   for (const a of (o.must_cite as { attack: string[] }).attack) if (!/^T\d{4}(\.\d{3})?$/.test(a)) throw new Error(`expected: bad technique id ${a}`);
   for (const f of o.csf_functions as string[]) if (!["GV", "ID", "PR", "DE", "RS", "RC"].includes(f)) throw new Error(`expected: bad CSF function ${f}`);
   for (const r of [...(o.must_identify as { id: string }[]), ...(o.must_not as { id: string }[])]) if (!/^[a-z0-9-]+$/.test(r.id)) throw new Error(`expected: bad rubric id ${r.id}`);
+}
+
+/**
+ * Why no brief could grade clean against this truth on this intake; empty when one could. Each
+ * must_cite value is read the way the grader reads a brief: a value the extractor would not see,
+ * or that does not trace, can never be cited. must_not lines are left alone, since naming the
+ * thing a brief must not claim is sound.
+ */
+export function truthProblems(e: Expected, intake: unknown, opts: LintOptions = {}): string[] {
+  const problems: string[] = [];
+  const cites: [Kind, string, string][] = [
+    ...e.must_cite.hosts.map((h): [Kind, string, string] => ["host", h.toLowerCase(), h]),
+    ...e.must_cite.rule_ids.map((r): [Kind, string, string] => ["rule_id", r, `rule ${r}`]),
+    ...e.must_cite.attack.map((a): [Kind, string, string] => ["attack", a, a]),
+  ];
+  for (const [kind, token, phrase] of cites) {
+    const { result, tokens } = analyze(phrase, intake, opts);
+    if (!tokens[kind].has(token)) problems.push(`${kind} ${token}: must_cite names it, and a brief stating it would not be read as citing it; it is not in the intake`);
+    else for (const u of result.unknown) problems.push(`${u.kind} ${u.token}: must_cite names it; ${u.reason}`);
+  }
+  for (const u of analyze(e.must_identify.map((m) => m.text).join("\n"), intake, opts).result.unknown) problems.push(`${u.kind} ${u.token}: a must_identify line names it; ${u.reason}`);
+  const both: [string, string[], string[] | "*"][] = [["rule_id", e.must_cite.rule_ids, e.must_not_cite.rule_ids], ["host", e.must_cite.hosts, e.must_not_cite.hosts], ["attack", e.must_cite.attack, e.must_not_cite.attack]];
+  for (const [kind, must, mustNot] of both) if (Array.isArray(mustNot)) for (const t of must) if (mustNot.includes(t)) problems.push(`${kind} ${t}: listed in both must_cite and must_not_cite`);
+  return [...new Set(problems)];
 }
 
 // *--- Helper Functions ---*

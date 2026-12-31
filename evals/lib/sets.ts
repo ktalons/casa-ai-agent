@@ -13,7 +13,7 @@
 
 // *--- Imports ---*
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { GradeResult } from "./grade.ts";
 
@@ -72,8 +72,10 @@ export type StoredGrade = GradeResult & { path: string };
 // *--- Configuration ---*
 
 export const SETS_PATH = join(import.meta.dir, "..", "fixture-sets.json");
+export const FIXTURES_DIR = join(import.meta.dir, "..", "..", "intake", "fixtures");
 
-const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** A fixture or session name: lower-case words joined by single hyphens, so it is safe as a folder name. */
+export const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 // *--- Core Logic ---*
 
@@ -112,6 +114,18 @@ export function variantOf(intakePath: string): string {
 /** Which set a fixture or variant belongs to; a fixture the manifest does not list is `unlisted`. */
 export function setOf(sets: FixtureSets, fixtureOrVariant: string): SetName | "unlisted" {
   return Object.hasOwn(sets.fixtures, baseName(fixtureOrVariant)) ? sets.fixtures[baseName(fixtureOrVariant)].set : "unlisted";
+}
+
+/**
+ * Whether `expectedPath` is the plugin's own ground truth file for `fixture`. A session's truth
+ * lives outside the plugin; under a listed fixture's name its grade would be filed in that set.
+ */
+export function isShippedTruth(expectedPath: string, fixture: string): boolean {
+  try {
+    return realpathSync(expectedPath) === realpathSync(join(FIXTURES_DIR, `${fixture}.expected.json`));
+  } catch {
+    return false;
+  }
 }
 
 /** The variants, in the given order, whose family is in `set`. */
@@ -157,7 +171,10 @@ export function summarize(grades: StoredGrade[], sets: FixtureSets): Summary {
   for (const g of grades) {
     // Records older than S2 carry no intake; their brief's name still says `.v2.` or `.v3.`.
     const legacy = /\.(v\d+)\./.exec(basename(g.brief))?.[1];
-    const variant = g.intake ? variantOf(g.intake) : legacy ? `${g.fixture}.${legacy}` : g.fixture;
+    const named = g.intake ? variantOf(g.intake) : legacy ? `${g.fixture}.${legacy}` : g.fixture;
+    // A session's intake is named by its producer, so two sessions can share a file name; the
+    // name in the ground truth tells them apart.
+    const variant = baseName(named) === g.fixture ? named : `${g.fixture} (${named})`;
     const prev = latest.get(variant);
     if (!prev || g.graded_at > prev.graded_at) latest.set(variant, g);
   }
