@@ -566,6 +566,6 @@ test("session scoring: evaluate takes an intake and a ground truth by path, with
   expect(s.some((x) => x.includes("`--intake`") && x.includes("`--expected`") && /no fixture is looked up/.test(x))).toBe(true);
   expect(s.some((x) => x.includes("`--brief`") && /required/.test(x) && /session/.test(x))).toBe(true);
   // The fixture form resolves as it did.
-  expect(flat).toContain("Intake: `${CLAUDE_PLUGIN_ROOT}/intake/fixtures/<fixture>.intake.json`.");
-  expect(flat).toContain("`${CLAUDE_PLUGIN_ROOT}/intake/fixtures/<base>.expected.json`");
+  expect(flat).toContain(`Intake: \`${ROOT_VAR}/intake/fixtures/<fixture>.intake.json\`.`);
+  expect(flat).toContain(`\`${ROOT_VAR}/intake/fixtures/<base>.expected.json\``);
 });

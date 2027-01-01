@@ -41,9 +41,10 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
   values hold a private-looking piece, such as an address whose first octet ends in `10`, is
   refused too. The runbook lists the forms and the limits.
 - `--redact` rewrites an IPv4-mapped address or a NAT64 address under `64:ff9b::/96` written
-  in hex when a colon follows it, as in a log line that ends the address with `: `. Before, that
-  colon left the address unread. It also reads a closing `::` in such an address as a last group
-  of zero. A NAT64 address under another prefix written in hex refuses the run there.
+  in hex when a colon follows it, as in a log line that ends the address with a colon and a
+  space. Before, that colon left the address unread. It also reads a closing `::` in such an
+  address as a last group of zero. A NAT64 address under another prefix written in hex refuses
+  the run there.
 - `--redact` rewrites such an address in hex when it stands directly after a label such as
   `via:` or `src:`, and keeps the label; before, the run refused, or wrote the text unchanged
   when a colon followed it. Where the label or a number before the address reads as groups of
