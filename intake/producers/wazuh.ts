@@ -1236,6 +1236,11 @@ function replay(o: Options, file: string, deps: Deps): Obj {
 
 interface Live { base: URL; auth: string; ca?: string; secrets: string[] }
 
+// SECURITY: the output check refuses any intake holding the password, so a short one refuses often.
+function warnShortPassword(pass: string, deps: Deps): void {
+  if (pass.length < MIN_PASSWORD_LENGTH) deps.stderr(`wazuh: the password is shorter than ${MIN_PASSWORD_LENGTH} characters; a short password matches ordinary text, so the output check may refuse runs\n`);
+}
+
 /** Checks every refusal before any request goes out. */
 function liveConfig(o: Options, deps: Deps): Live {
   const rawUrl = o.url ?? deps.env.WAZUH_INDEXER_URL;
@@ -1263,8 +1268,7 @@ function liveConfig(o: Options, deps: Deps): Live {
     }
   }
   if (!pass) throw new UsageError("live mode needs a password: set WAZUH_INDEXER_PASS or use --password-file <path>");
-  // SECURITY: the output check refuses any intake holding the password, so a short one refuses often.
-  if (pass.length < MIN_PASSWORD_LENGTH) deps.stderr(`wazuh: the password is shorter than ${MIN_PASSWORD_LENGTH} characters; a short password matches ordinary text, so the output check may refuse runs\n`);
+  warnShortPassword(pass, deps);
   const caPath = o.caFile ?? deps.env.WAZUH_INDEXER_CA;
   let ca: string | undefined;
   if (caPath) {
@@ -1429,8 +1433,13 @@ const checkCredential = (s: string, spellings: string[]): string | null => spell
 async function run(o: Options, deps: Deps, register: (s: string[]) => void): Promise<string> {
   let secrets: string[] = [];
   let doc: Obj;
-  if (o.replay !== undefined) doc = replay(o, o.replay, deps);
-  else {
+  if (o.replay !== undefined) {
+    // SECURITY: a replay sends no credentials, but a recording can hold the ones this environment
+    // carries, so its output gets the check a live run's output gets. main has registered them.
+    secrets = environmentSecrets(deps.env);
+    if (secrets.length) warnShortPassword(secrets[0], deps);
+    doc = replay(o, o.replay, deps);
+  } else {
     const live = liveConfig(o, deps);
     secrets = live.secrets;
     // SECURITY: every later message is scrubbed of the credentials, wherever they were read from.
@@ -1449,56 +1458,63 @@ async function run(o: Options, deps: Deps, register: (s: string[]) => void): Pro
   return json;
 }
 
+/** The password and Basic token a run in this environment would send, or none. */
+const environmentSecrets = (env: Deps["env"]): string[] => {
+  const pass = env.WAZUH_INDEXER_PASS;
+  return pass ? [pass, Buffer.from(`${env.WAZUH_INDEXER_USER ?? ""}:${pass}`).toString("base64")] : [];
+};
+
+/** Returns the stderr text to print for a message, or null when nothing can be printed safely. */
+export function scrubMessage(m: string, secrets: string[]): string | null {
+  const spellings = credentialSpellings(secrets);
+  const scrubbed = spellings.reduce((acc, s) => acc.split(s).join("[redacted]"), m);
+  // SECURITY: a credential split by characters that are not printed is still the credential, so
+  // those characters are removed from the message before it is decoded, to mend a split
+  // encoding, and from each decoded view, to mend a split the encoding carried. A spelling
+  // counts with them removed too. This fails closed: when the password itself holds one, a
+  // message that holds its other characters in a row is replaced as well.
+  // A break inside a character above U+FFFF leaves its two halves apart, so the halves are
+  // joined again before a half left alone is removed, and a joined character that is itself
+  // not printed is removed after that. The reading that keeps such a joined character, and
+  // where the text holds a lone half the reading with every lone half removed first, are
+  // kept beside it, because each finds a split the other two miss.
+  const unprinted = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Z}\p{M}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+  const squeezes = (s: string): string[] => {
+    const kept = s.replace(unprinted, "");
+    // Text with no half in it at all, paired or alone, has one reading.
+    if (!/[\ud800-\udfff]/.test(kept)) return [kept];
+    const whole = kept.replace(/\p{Cs}/gu, "");
+    const joined = whole.replace(unprinted, "");
+    const bare = /\p{Cs}/u.test(s) ? s.replace(/\p{Cs}/gu, "").replace(unprinted, "") : joined;
+    return [...new Set([joined, whole, bare])];
+  };
+  const squeezed = [...spellings, ...spellings.flatMap(squeezes).filter((x) => x.length)];
+  const check = (s: string): string | null => [s, ...squeezes(s)].reduce<string | null>((hit, view) => hit ?? checkCredential(view, squeezed), null);
+  const found = (text: string): boolean => encodedReader(check, decodingCeiling(text.length), true)(text) !== null;
+  // SECURITY: a diagnostic quotes a value as JSON, where a line break or tab is a backslash and a
+  // letter and a backslash is two, or prints it raw. So the message is read as it stands and
+  // with that quoting undone, each with its unprinted characters kept, so split base64 is
+  // joined, and removed, so a credential or an encoding split by one is whole.
+  const safe = (message: string): boolean => {
+    const unquoted = message.replace(/\\(u[0-9a-f]{4}|[^])/gi, (_pair, c: string) => c.length === 5 ? String.fromCharCode(Number.parseInt(c.slice(1), 16)) : JSON_ESCAPES[c] ?? c);
+    return ![message, unquoted].some((text) => found(text) || squeezes(text).some(found));
+  };
+  const fallback = "wazuh: [redacted]\n";
+  if (safe(scrubbed)) return scrubbed;
+  // The replacement is a constant, so it is held back only when it holds a spelling as it is.
+  return checkCredential(fallback, spellings) ? null : fallback;
+}
+
 /** Runs the CLI against injected dependencies and returns the exit code. */
 export async function main(argv: string[], deps: Deps): Promise<number> {
   let secrets: string[] = [];
   // SECURITY: validation errors can quote alert text, including encoded credentials.
   const stderr = (m: string): void => {
-    if (!secrets.length) {
-      deps.stderr(m);
-      return;
-    }
-    const spellings = credentialSpellings(secrets);
-    const scrubbed = spellings.reduce((acc, s) => acc.split(s).join("[redacted]"), m);
-    // SECURITY: a credential split by characters that are not printed is still the credential, so
-    // those characters are removed from the message before it is decoded, to mend a split
-    // encoding, and from each decoded view, to mend a split the encoding carried. A spelling
-    // counts with them removed too. This fails closed: when the password itself holds one, a
-    // message that holds its other characters in a row is replaced as well.
-    // A break inside a character above U+FFFF leaves its two halves apart, so the halves are
-    // joined again before a half left alone is removed, and a joined character that is itself
-    // not printed is removed after that. The reading that keeps such a joined character, and
-    // where the text holds a lone half the reading with every lone half removed first, are
-    // kept beside it, because each finds a split the other two miss.
-    const unprinted = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Z}\p{M}\p{Default_Ignorable_Code_Point}\u2800]/gu;
-    const squeezes = (s: string): string[] => {
-      const kept = s.replace(unprinted, "");
-      // Text with no half in it at all, paired or alone, has one reading.
-      if (!/[\ud800-\udfff]/.test(kept)) return [kept];
-      const whole = kept.replace(/\p{Cs}/gu, "");
-      const joined = whole.replace(unprinted, "");
-      const bare = /\p{Cs}/u.test(s) ? s.replace(/\p{Cs}/gu, "").replace(unprinted, "") : joined;
-      return [...new Set([joined, whole, bare])];
-    };
-    const squeezed = [...spellings, ...spellings.flatMap(squeezes).filter((x) => x.length)];
-    const check = (s: string): string | null => [s, ...squeezes(s)].reduce<string | null>((hit, view) => hit ?? checkCredential(view, squeezed), null);
-    const found = (text: string): boolean => encodedReader(check, decodingCeiling(text.length), true)(text) !== null;
-    // SECURITY: a diagnostic quotes a value as JSON, where a line break or tab is a backslash and a
-    // letter and a backslash is two, or prints it raw. So the message is read as it stands and
-    // with that quoting undone, each with its unprinted characters kept, so split base64 is
-    // joined, and removed, so a credential or an encoding split by one is whole.
-    const safe = (message: string): boolean => {
-      const unquoted = message.replace(/\\(u[0-9a-f]{4}|[^])/gi, (_pair, c: string) => c.length === 5 ? String.fromCharCode(Number.parseInt(c.slice(1), 16)) : JSON_ESCAPES[c] ?? c);
-      return ![message, unquoted].some((text) => found(text) || squeezes(text).some(found));
-    };
-    const fallback = "wazuh: [redacted]\n";
-    if (safe(scrubbed)) deps.stderr(scrubbed);
-    // The replacement is a constant, so it is held back only when it holds a spelling as it is.
-    else if (!checkCredential(fallback, spellings)) deps.stderr(fallback);
+    const out = secrets.length ? scrubMessage(m, secrets) : m;
+    if (out !== null) deps.stderr(out);
   };
   // SECURITY: registered before parseArgs, so no argument-parsing message can carry the environment password.
-  const pass = deps.env.WAZUH_INDEXER_PASS;
-  if (pass) secrets = [pass, Buffer.from(`${deps.env.WAZUH_INDEXER_USER ?? ""}:${pass}`).toString("base64")];
+  secrets = environmentSecrets(deps.env);
   try {
     const o = parseArgs(argv);
     const json = await run(o, { ...deps, stderr }, (s) => {

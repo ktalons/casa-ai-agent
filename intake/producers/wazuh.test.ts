@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateIntake } from "../Validate.ts";
-import { type Deps, type FetchFn, type FetchInit, main, redactIntake } from "./wazuh.ts";
+import { type Deps, type FetchFn, type FetchInit, main, redactIntake, scrubMessage } from "./wazuh.ts";
 
 // *--- Configuration ---*
 
@@ -114,6 +114,28 @@ function indexerFake(seen: Call[], status = 200): FetchFn {
 }
 
 const liveEnv = { WAZUH_INDEXER_URL: "https://indexer.example:9200", WAZUH_INDEXER_USER: USER, WAZUH_INDEXER_PASS: PW };
+
+const OUTPUT_REFUSED = /^wazuh: the intake holds the indexer credentials( inside encoded text)?; nothing written\n$/;
+
+/**
+ * A rejected replay as the stderr check sees it. With the password in the environment the output
+ * check can refuse first, so the validation message is taken from a run without the password and
+ * put through the exported check with the secrets main would hold. The run with the password is
+ * asserted as well: it fails, writes nothing, and prints that same text or, where the text was
+ * changed, the output check's refusal.
+ */
+async function diagnosed(argv: string[], env: Record<string, string>): Promise<Ran> {
+  const pass = env.WAZUH_INDEXER_PASS;
+  const guarded = await run(argv, { env });
+  const raw = await run(argv, { env: { ...env, WAZUH_INDEXER_PASS: "" } });
+  const err = scrubMessage(raw.err, [pass, Buffer.from(`${env.WAZUH_INDEXER_USER ?? ""}:${pass}`).toString("base64")]) ?? "";
+  const printed = guarded.err.replace(/^wazuh: the password is shorter than [^\n]*\n/, "");
+  expect(guarded.code).toBe(1);
+  expect(guarded.out).toBe("");
+  // A message the stderr check leaves as it is must be printed by main, never refused in its place.
+  if (err === raw.err || !OUTPUT_REFUSED.test(printed)) expect(printed).toBe(err);
+  return { code: raw.code, out: raw.out, err };
+}
 
 // *--- Replay ---*
 
@@ -371,6 +393,30 @@ describe("live mode", () => {
       const r = await run([...argv], { env, fetch });
       expect(r.code).toBe(1);
       expect(r.err).not.toContain(pw);
+    }
+  });
+
+  test("stderr scrub: a warning printed during a live run hides both passwords", async () => {
+    // The file's password is the one sent; the environment's is still this machine's secret.
+    // An error code is letters and underscores only, so both passwords are.
+    const filed = "Filepw_canary";
+    const inEnv = "Envpw_canary";
+    const file = join(dir, "pw-warning.txt");
+    writeFileSync(file, `${filed}\n`, { mode: 0o600 });
+    const base = indexerFake([]);
+    for (const leaked of [filed, inEnv]) {
+      const r = await run(["--password-file", file], {
+        env: { ...liveEnv, WAZUH_INDEXER_PASS: inEnv },
+        // An error code is the one part of a failed request that reaches the message.
+        fetch: async (u, i) => {
+          if (JSON.parse(i.body).size === 0) throw Object.assign(new Error("x"), { code: `E_${leaked}` });
+          return base(u, i);
+        },
+      });
+      expect(r.code).toBe(0);
+      expect(r.err).toContain("pipeline query failed");
+      expect(r.err).toContain("[redacted]");
+      expect(r.err).not.toContain(leaked);
     }
   });
 
@@ -811,7 +857,7 @@ describe("review findings, round 2", () => {
     const pw = 'pw"quote\\canary';
     const delta = join(dir, "escaped-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "h", port: 1, proto: `x ${pw} y`, status: "new" }] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { WAZUH_INDEXER_PASS: pw } });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { WAZUH_INDEXER_PASS: pw });
     expect(r.code).toBe(1);
     expect(r.err).toContain("failed validation");
     expect(r.err).not.toContain(pw);
@@ -1769,7 +1815,7 @@ describe("encoded indexer credentials", () => {
     const encoded = percent(base64(PW));
     const delta = join(dir, "encoded-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: encoded, status: "new" }] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: liveEnv });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], liveEnv);
     expect(r.code).toBe(1);
     expect(r.out).toBe("");
     expect(r.err).not.toContain(PW);
@@ -1788,7 +1834,7 @@ describe("encoded indexer credentials", () => {
     for (const encoded of [split(base64(PW)), split(base64(token)), split(PW), `corp${gap}${split(base64(PW))}`, `abc${gap}${base64(PW)}`, `a${gap}${base64(PW)}`]) {
       const delta = join(dir, "split-delta.json");
       writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: encoded, status: "new" }] }));
-      const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: liveEnv });
+      const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], liveEnv);
       expect(r.code).toBe(1);
       expect(r.out).toBe("");
       expect(r.err).toBe("wazuh: [redacted]\n");
@@ -1799,7 +1845,7 @@ describe("encoded indexer credentials", () => {
     const password = "alpha\\beta98";
     const delta = join(dir, "backslash-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: `alpha\\${gap}beta98`, status: "new" }] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: password });
     expect(r.code).toBe(1);
     expect(r.out).toBe("");
     expect(r.err).toBe("wazuh: [redacted]\n");
@@ -1812,7 +1858,7 @@ describe("encoded indexer credentials", () => {
       for (const body of [{ markdown: "", baseline: split, changes: [change] }, { markdown: "", baseline: null, changes: [{ ...change, [split]: 1 }] }, { markdown: "", baseline: null, changes: [{ ...change, status: split }] }]) {
         const delta = join(dir, "raw-delta.json");
         writeFileSync(delta, JSON.stringify(body));
-        const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+        const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: password });
         expect(r.code).toBe(1);
         expect(r.out).toBe("");
         expect(r.err).toBe("wazuh: [redacted]\n");
@@ -1828,7 +1874,7 @@ describe("encoded indexer credentials", () => {
     else if (where !== "baseline") change[where] = value;
     const delta = join(dir, "rejected-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: where === "baseline" ? value : null, changes: [change] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: password });
     expect(r.code).toBe(1);
     expect(r.out).toBe("");
     return r.err;
@@ -1949,7 +1995,7 @@ describe("encoded indexer credentials", () => {
   ])("encoded credential: a password of %j and a rejected value of %j", async (password, baseline, hidden) => {
     const delta = join(dir, "spaced-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline, changes: [] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: password });
     expect(r.code).toBe(1);
     if (hidden) expect(r.err).toBe("wazuh: [redacted]\n");
     else expect(r.err).toContain("root.recon_delta.baseline");
@@ -1966,7 +2012,7 @@ describe("encoded indexer credentials", () => {
     for (const [i, value] of values.entries()) {
       const delta = join(dir, `split-${i}.json`);
       writeFileSync(delta, JSON.stringify({ markdown: "", baseline: value, changes: [] }));
-      const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+      const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: password });
       expect(r.code).toBe(1);
       expect(r.err).toBe("wazuh: [redacted]\n");
     }
@@ -1978,7 +2024,7 @@ describe("encoded indexer credentials", () => {
     for (const gap of ["\n", "\t", "\r", " "]) for (const at of [16, 17]) {
       const delta = join(dir, "escape-break.json");
       writeFileSync(delta, JSON.stringify({ markdown: "", baseline: percent.slice(0, at) + gap + percent.slice(at), changes: [] }));
-      const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+      const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: password });
       expect(r.err).toBe("wazuh: [redacted]\n");
     }
   });
@@ -1986,15 +2032,26 @@ describe("encoded indexer credentials", () => {
   test("encoded credential: a base64 run too long to decode is not printed", async () => {
     const delta = join(dir, "oversized-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: base64(`${"x".repeat(1_572_867)}pw-canary-7f3a9c`), changes: [] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: "pw-canary-7f3a9c" } });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: "pw-canary-7f3a9c" });
     expect(r.code).toBe(1);
     expect(r.err).toBe("wazuh: [redacted]\n");
+  });
+
+  test("encoded credential: main prints nothing when the replacement line holds the password", async () => {
+    // The output check does not read a password split by a zero-width space, so this one reaches
+    // the stderr check through main, which must print neither the message nor the replacement.
+    const delta = join(dir, "silent-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: "tcp", status: "red\u200bacted" }] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: "redacted" } });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toBe("");
   });
 
   test("encoded credential: nothing is printed when the replacement line itself holds the password", async () => {
     const delta = join(dir, "fallback-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: "was redacted", changes: [] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: "redacted" } });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { ...liveEnv, WAZUH_INDEXER_PASS: "redacted" });
     expect(r.code).toBe(1);
     expect(r.err).toBe("");
   });
@@ -2002,8 +2059,121 @@ describe("encoded indexer credentials", () => {
   test("encoded credential: a validation diagnostic with escaped line breaks and no credential is printed", async () => {
     const delta = join(dir, "plain-delta.json");
     writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: "first\nsecond\tthird", status: "new" }] }));
-    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: liveEnv });
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], liveEnv);
     expect(r.code).toBe(1);
     expect(r.err).toContain(String.raw`first\nsecond\tthird`);
+  });
+});
+
+// *--- Replay Credential Check ---*
+
+describe("replay credential check", () => {
+  const TOKEN = Buffer.from(`${USER}:${PW}`).toString("base64");
+  const env = { WAZUH_INDEXER_USER: USER, WAZUH_INDEXER_PASS: PW };
+  const recording = (description: string): string => {
+    const file = join(dir, `replay-credential-${Math.random().toString(36).slice(2)}.jsonl`);
+    const hit = { _id: "a1", _source: { "@timestamp": "2026-08-04T04:10:00.100Z", id: "a1", rule: { level: 13, id: "100", description, mitre: {}, groups: ["g"] }, agent: { name: "corp01" }, data: {} } };
+    writeFileSync(file, `${JSON.stringify(hit)}\n`);
+    return file;
+  };
+
+  test.each([
+    ["the password in a description", `login failed for the service account with ${PW}`, []],
+    ["the password in a description, under --redact", `login failed for the service account with ${PW}`, ["--redact"]],
+    ["the Basic token in a description", `header Authorization: Basic ${TOKEN}`, []],
+    ["base64 of the password in a description", `payload ${base64(PW)}`, []],
+    ["base64 of the password in a description, under --redact", `payload ${base64(PW)}`, ["--redact"]],
+    ["the password as the source name", "an ordinary alert", ["--source", PW]],
+    ["the Basic token as the source name, under --redact", "an ordinary alert", ["--redact", "--source", TOKEN]],
+  ])("replay credential: a replay refuses output that holds the credentials (%s)", async (_name, description, extra) => {
+    const out = join(dir, "replay-credential-out.json");
+    rmSync(out, { force: true });
+    const argv = ["--replay", recording(description), ...SAMPLE_END, ...extra];
+    const r = await run([...argv, "--stdout"], { env });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toMatch(OUTPUT_REFUSED);
+    expect((await run([...argv, "--out", out], { env })).code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("replay credential: every output check runs in replay", async () => {
+    const delta = join(dir, "replay-credential-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [] }));
+    const held = ["--replay", recording(`login with ${PW}`), ...SAMPLE_END, "--stdout"];
+    // A password that only the check on the serialized output finds: it spans JSON syntax.
+    const span = 'pw-canary",\n  "consumer';
+    for (const [argv, over] of [
+      [held, { WAZUH_INDEXER_PASS: PW }],
+      [[...held, "--recon-delta", delta], env],
+      [["--replay", recording("login with Zq7#k"), ...SAMPLE_END, "--stdout"], { ...env, WAZUH_INDEXER_PASS: "Zq7#k" }],
+      [["--replay", recording("plain"), ...SAMPLE_END, "--stdout", "--source", "pw-canary"], { ...env, WAZUH_INDEXER_PASS: span }],
+      [["--replay", recording(base64(base64(base64(base64(TOKEN))))), ...SAMPLE_END, "--stdout"], env],
+    ] as [string[], Record<string, string>][]) {
+      const r = await run(argv, { env: over });
+      expect(r.code).toBe(1);
+      expect(r.out).toBe("");
+      expect(r.err.replace(/^wazuh: the password is shorter than [^\n]*\n/, "")).toMatch(OUTPUT_REFUSED);
+    }
+  });
+
+  test("stderr scrub: the Basic token is found where the password is one layer too deep", async () => {
+    const deep = base64(base64(base64(base64(TOKEN))));
+    const delta = join(dir, "token-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: `${deep.slice(0, 9)}\u200b${deep.slice(9)}`, status: "new" }] }));
+    const r = await diagnosed(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], env);
+    expect(r.err).toBe("wazuh: [redacted]\n");
+  });
+
+  test("stderr scrub: a live run hides the token of a password read from a file", async () => {
+    const filed = "Filepw-canary-5d1e";
+    const file = join(dir, "pw-token.txt");
+    writeFileSync(file, `${filed}\n`, { mode: 0o600 });
+    const deep = base64(base64(base64(base64(base64(`${USER}:${filed}`)))));
+    const delta = join(dir, "file-token-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: `${deep.slice(0, 9)}\u200b${deep.slice(9)}`, status: "new" }] }));
+    const r = await run(["--password-file", file, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: undefined }, fetch: indexerFake([]) });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toBe("wazuh: [redacted]\n");
+  });
+
+  test("stderr scrub: a usage error is scrubbed like any other message", async () => {
+    const r = await run(["--stdout"], { env: { ...env, WAZUH_INDEXER_PASS: "live mode" } });
+    expect(r.code).toBe(2);
+    expect(r.err).not.toContain("live mode");
+  });
+
+  test("replay credential: a short password is warned about before the recording is read", async () => {
+    const r = await run(["--replay", join(dir, "no-such-recording.jsonl"), "--stdout"], { env: { WAZUH_INDEXER_USER: USER, WAZUH_INDEXER_PASS: "zq9!" } });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("shorter than 8 characters");
+  });
+
+  test("replay credential: a replay without the password in the environment is unchanged", async () => {
+    const file = recording(`login failed for the service account with ${PW}`);
+    for (const extra of [[], ["--redact"]]) {
+      const bare = await run(["--replay", file, ...SAMPLE_END, "--stdout", ...extra], { env: {} });
+      expect(bare.code).toBe(0);
+      expect(bare.out).toContain(PW);
+      const empty = await run(["--replay", file, ...SAMPLE_END, "--stdout", ...extra], { env: { WAZUH_INDEXER_USER: USER, WAZUH_INDEXER_PASS: "" } });
+      expect(empty).toEqual(bare);
+    }
+  });
+
+  test("replay credential: a harmless recording is written the same with an unrelated password set", async () => {
+    for (const extra of [[], ["--redact"]]) {
+      const bare = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", ...extra], { env: {} });
+      const set = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", ...extra], { env: { WAZUH_INDEXER_USER: USER, WAZUH_INDEXER_PASS: "an-unrelated-long-password-41c7" } });
+      expect(bare.code).toBe(0);
+      expect(set).toEqual(bare);
+    }
+  });
+
+  test("replay credential: a short password in the environment prints the live warning", async () => {
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout"], { env: { WAZUH_INDEXER_USER: USER, WAZUH_INDEXER_PASS: "zq9!" } });
+    expect(r.err).toContain("shorter than 8 characters");
+    const long = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout"], { env });
+    expect(long.err).not.toContain("shorter than 8 characters");
   });
 });

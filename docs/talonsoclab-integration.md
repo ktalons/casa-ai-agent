@@ -239,9 +239,11 @@ encoding of the password that is split inside a further layer of encoding, eithe
 those characters other than a space, tab, carriage return or line feed, or by any break inside a
 percent escape or, for a password with a character outside ASCII, between two escapes. A message
 whose text, with those characters removed, makes one base64-alphabet run over 2 MiB is replaced.
-The credential check on the intake runs on a live run only. A replay's output is not checked for
-the indexer credentials, even when the password is in the environment, so a recording that holds
-the password is written with it.
+The credential check on the intake, called the live credential check above, also runs on a
+replay when `WAZUH_INDEXER_PASS` is set: a replay whose output would hold that password or its
+Basic token is refused and nothing is written. It checks the output and not the recording, so a
+recording can still hold the password in an alert or field the intake leaves out. A replay with
+no password in the environment is not checked.
 6to4-style embedded addresses are outside redaction coverage. Read an intake before it goes
 anywhere public. Pick an `<output-root>` outside any tracked public path, and set CASA's
 `output_root` plugin option to the same directory (below), so briefs and drafts land there too.

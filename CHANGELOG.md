@@ -60,6 +60,9 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
   fails closed: when the password itself holds a space or another of the removed characters, a
   message that holds its other characters in a row is replaced too. The runbook lists the
   forms known to be missed.
+- A replay now checks its output for the indexer password and Basic token when
+  `WAZUH_INDEXER_PASS` is set, as a live run does, and refuses when the output would hold one.
+  Before, a replay wrote it. A replay with no password in the environment is unchanged.
 - `--redact` and the live credential check now read a base64 run that starts exactly where a
   percent-encoded span ends. Before, a doubly encoded character directly before the run hid it.
 - The Wazuh producer checks percent-encoding and short, wrapped, and nested base64 for
