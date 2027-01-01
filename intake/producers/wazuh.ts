@@ -802,7 +802,10 @@ function* base64Runs(s: string, changed: Span[] | undefined, spanning: boolean):
     const gaps: number[] = [];
     if (spanning) {
       let at = 0;
-      for (const piece of raw.split(BLOB_SPACE)) gaps.push((at += piece.length));
+      for (const piece of raw.split(BLOB_SPACE)) {
+        at += piece.length;
+        gaps.push(at);
+      }
     }
     let gap = 0;
     for (const run of joined.matchAll(BLOB)) {
@@ -911,6 +914,11 @@ function decodingCeiling(length: number, lowerLimit?: number): number {
  */
 function encodedReader(check: StringCheck, remaining: number, refuseOversized: boolean, pieces?: StringCheck, literals: string[] = []): StringCheck {
   const workLimit = "encoded text exceeds the decoding work limit";
+  /** Takes units from the work ceiling. True once more than the ceiling is spent. */
+  const spent = (units: number): boolean => {
+    remaining -= units;
+    return remaining < 0;
+  };
   // A literal can begin at an escape's first hex digit or at its second, and as UTF-16LE at its
   // second. What follows the escape is then the rest of the literal.
   const isHex = (b: number): boolean => (b >= 0x30 && b <= 0x39) || ((b | 0x20) >= 0x61 && (b | 0x20) <= 0x66);
@@ -924,7 +932,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
   const reread = (s: string): string | null => {
     if (!pieces) return null;
     // SECURITY: charge for both scans before running them.
-    if ((remaining -= 2 * s.length) < 0) return workLimit;
+    if (spent(2 * s.length)) return workLimit;
     const found = check(s) ?? pieces(s);
     return found ? `${found} inside encoded text` : null;
   };
@@ -932,12 +940,12 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
   const visit = (s: string, depth: number, changed?: Span[], reading: Reading = "strict"): string | null => {
     const loose = reading !== "strict";
     // SECURITY: charge for each view before scanning it to bound aggregate work.
-    if ((remaining -= s.length) < 0) return workLimit;
+    if (spent(s.length)) return workLimit;
     const found = check(s);
     if (found) return depth === 0 ? found : `${found} inside encoded text`;
     if (loose && pieces) {
       // SECURITY: the second scan of a loose view is charged like the first.
-      if ((remaining -= s.length) < 0) return workLimit;
+      if (spent(s.length)) return workLimit;
       const piece = pieces(s);
       if (piece) return `${piece} inside encoded text`;
     }
@@ -945,7 +953,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
 
     if (/%[0-9a-f]{2}/i.test(s)) {
       // SECURITY: charge for replacing percent runs and recording spans before visiting the result.
-      if ((remaining -= s.length) < 0) return workLimit;
+      if (spent(s.length)) return workLimit;
       const spans: Span[] = [];
       let removed = 0;
       const decoded = s.replace(PERCENT_RUN, (run: string, index: number) => {
@@ -958,7 +966,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
       if (problem) return problem;
 
       // SECURITY: read the percent-decoded bytes as UTF-16 too, so wide text cannot pass as bytes.
-      if ((remaining -= s.length) < 0) return workLimit;
+      if (spent(s.length)) return workLimit;
       const bytes = percentBytes(s);
       let first = true;
       for (const view of decodings(bytes)) {
@@ -985,7 +993,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
           const { bytes, digits } = decodedEscapes(s);
           for (const tail of digits.size ? tails : []) {
             // SECURITY: the search reads each byte once whatever the literal repeats, and that work is charged.
-            if ((remaining -= bytes.length) < 0) return workLimit;
+            if (spent(bytes.length)) return workLimit;
             const begins = (at: number): boolean => {
               const from = digits.get(at);
               return from !== undefined && tail.lead.every((b, i) => s.charCodeAt(from + 2 - tail.lead.length + i) === b);
@@ -994,15 +1002,15 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
             if (found) return `${found} inside encoded text`;
           }
         }
-        for (const escape of s.matchAll(ESCAPE)) {
-          const from = escape.index + 1;
+        for (const hit of s.matchAll(ESCAPE)) {
+          const from = hit.index + 1;
           // SECURITY: both matches below stop after a fixed count, and the text kept is charged.
-          if ((remaining -= 8) < 0) return workLimit;
+          if (spent(8)) return workLimit;
           const zero = s.charCodeAt(from + 2) === 0 || s.startsWith("%00", from + 2);
           const head = startingAt(VALUE_HEAD[zero ? 1 : 0], s, from);
           if (head.length < 6) continue;
           const raw = VALUE_MARK.test(head) ? startingAt(VALUE_RUN[zero ? 1 : 0], s, from) : head;
-          if ((remaining -= raw.length) < 0) return workLimit;
+          if (spent(raw.length)) return workLimit;
           const kept = percentBytes(raw);
           const wide = zero ? kept.subarray(1, kept.length - ((kept.length - 1) & 1)).toString("utf16le") : "";
           const again = reread(kept.toString("utf8")) ?? (wide ? reread(wide) : null);
@@ -1026,7 +1034,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
       // A run may start in adjacent text, shifting the base64 groups by up to three characters.
       for (let offset = 0; offset < 4; offset++) {
         // SECURITY: charge for the byte decode and five text conversions before allocating them.
-        if ((remaining -= 3 * (run.length - offset)) < 0) return workLimit;
+        if (spent(3 * (run.length - offset))) return workLimit;
         const bytes = Buffer.from(run.slice(offset), "base64");
         for (const decoded of decodings(bytes)) {
           if (!decoded) continue;
@@ -1496,7 +1504,7 @@ export function scrubMessage(m: string, secrets: string[]): string | null {
   // with that quoting undone, each with its unprinted characters kept, so split base64 is
   // joined, and removed, so a credential or an encoding split by one is whole.
   const safe = (message: string): boolean => {
-    const unquoted = message.replace(/\\(u[0-9a-f]{4}|[^])/gi, (_pair, c: string) => c.length === 5 ? String.fromCharCode(Number.parseInt(c.slice(1), 16)) : JSON_ESCAPES[c] ?? c);
+    const unquoted = message.replace(/\\(u[0-9a-f]{4}|[\s\S])/gi, (_pair, c: string) => c.length === 5 ? String.fromCharCode(Number.parseInt(c.slice(1), 16)) : JSON_ESCAPES[c] ?? c);
     return ![message, unquoted].some((text) => found(text) || squeezes(text).some(found));
   };
   const fallback = "wazuh: [redacted]\n";

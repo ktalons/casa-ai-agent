@@ -1883,7 +1883,7 @@ describe("encoded indexer credentials", () => {
   const HALVES = "zz\ud83d\n\ude00-canary-9";
   // The England flag: one visible character above U+FFFF and six tag characters, which are not printed.
   const FLAG = "zz\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}-canary-9";
-  const every = (text: string, n: number, gap: string): string => (text.match(new RegExp(`[^]{1,${n}}`, "g")) ?? []).join(gap);
+  const every = (text: string, n: number, gap: string): string => (text.match(new RegExp(`[\\s\\S]{1,${n}}`, "g")) ?? []).join(gap);
   const wide = (text: string): string => Buffer.from(text, "utf16le").toString("base64");
 
   // A break inside a character above U+FFFF leaves its two UTF-16 halves apart.
@@ -1894,7 +1894,7 @@ describe("encoded indexer credentials", () => {
     ["a no-break space between the halves", ASTRAL, "baseline", "zz\ud83d\u00a0\ude00-canary-9"],
     ["base64 of the UTF-16 bytes", ASTRAL, "baseline", Buffer.from(HALVES, "utf16le").toString("base64")],
     ["base64 of the UTF-16 bytes, split", ASTRAL, "status", (Buffer.from(HALVES, "utf16le").toString("base64").match(/.{1,8}/g) ?? []).join("\u00a0")],
-    ["cut every three units", ASTRAL, "status", (ASTRAL.match(/[^]{1,3}/g) ?? []).join("\n")],
+    ["cut every three units", ASTRAL, "status", (ASTRAL.match(/[\s\S]{1,3}/g) ?? []).join("\n")],
     ["a password of such characters only", "\u{1f600}\u{1f601}\u{1f602}\u{1f603}", "status", "\u{1f600}\ud83d\n\ude01\u{1f602}\u{1f603}"],
     ["a break between two whole ones", "\u{1f600}\u{1f601}\u{1f602}\u{1f603}", "status", "\u{1f600}\u{1f601}\n\u{1f602}\u{1f603}"],
     ["a break inside one and a lone half elsewhere", ASTRAL, "status", "zz\ud83d\n\ude00-can\ud83dary-9"],
