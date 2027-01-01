@@ -991,6 +991,23 @@ describe("redaction depth", () => {
     expect(r.err).not.toContain(encoded);
   });
 
+  // A base64 run can begin exactly where a percent-decoded span ends. In the raw text the escape's
+  // digits glue to the run; only the decoded view shows it clean, so that view must read it.
+  test.each([
+    ["a double-encoded character", (run: string) => `user%2540${run}`],
+    ["a double-encoded NUL", (run: string) => `x%2500${run}`],
+    ["double-encoded brackets on both sides", (run: string) => `x%255B${run}%255D`],
+    ["an escape, then a word glued to the run", (run: string) => `a%20xxx${run}%20b`],
+  ])("redact depth: refuses base64 that starts where %s ends", async (_name, wrap) => {
+    for (const [value, run] of [[v4, base64(v4)], [v4, base64(`${v4} logged on to the server`)], [sid, base64(sid)]]) {
+      const { r, out } = await redactOne(wrap(run));
+      expect([run, r.code]).toEqual([run, 1]);
+      expect(existsSync(out)).toBe(false);
+      expect(r.err).toContain("detections[0].description");
+      expect(r.err).not.toContain(value);
+    }
+  });
+
   test.each([
     ["process GUID in percent-encoding", PROCESS_GUID, percent(PROCESS_GUID)],
     ["parent GUID in nested wrapped UTF-16BE base64", PARENT_GUID, (base64(bigEndian(PARENT_GUID).toString("base64")).match(/.{1,29}/g) ?? []).join(" \n")],
@@ -1035,9 +1052,146 @@ describe("redaction depth", () => {
 
   test("redact dotted tail: leaves global IPv6 and still aliases mapped and NAT64 tails", async () => {
     const global = "2001:db8:ffff:fd00:0:0:10.1.2.3";
-    const { r, desc } = await redactOne(`[${global}] ::ffff:10.1.2.3 64:ff9b::10.1.2.3 ::ffff:a01:203 64:ff9b::a01:203 ${base64(global)}`);
+    const { r, desc } = await redactOne(`[${global}] ::ffff:10.1.2.3 64:ff9b::10.1.2.3 ::ffff:a01:203 64:ff9b::a01:203 (${base64(global)})`);
     expect(r.code).toBe(0);
-    expect(desc).toBe(`[${global}] ::ffff:192.0.2.1 64:ff9b::192.0.2.1 ::ffff:c000:201 64:ff9b::c000:201 ${base64(global)}`);
+    expect(desc).toBe(`[${global}] ::ffff:192.0.2.1 64:ff9b::192.0.2.1 ::ffff:c000:201 64:ff9b::c000:201 (${base64(global)})`);
+  });
+
+  // Text after a label that reads as a global address can as well be numbers before a private
+  // address, so only a whole run of hex and colons is kept as one.
+  test("redact label: a global IPv6 address glued after a label is not read as one", async () => {
+    const full = "2001:0db8:1111:2222:3333:4444:192.168.100.100";
+    const { r, desc } = await redactOne("addr:2606:4700::10.1.2.3 src:2001:db8::10.1.2.3 peer was 2606:4700::10.1.2.3");
+    expect(r.code).toBe(0);
+    expect(desc).toBe("addr:2606:4700::192.0.2.1 src:2001:db8::192.0.2.1 peer was 2606:4700::10.1.2.3");
+    expect((await redactOne("dc:2001:db8:1:2:3:4:10.2.3.4")).desc).toBe("dc:2001:db8:1:2:3:4:192.0.2.1");
+    expect((await redactOne(`deadbeefcafe:${full}`)).desc).toBe("deadbeefcafe:2001:0db8:1111:2222:3333:4444:192.0.2.1");
+    expect((await redactOne("abcd:2001:db8::10.1.2.3")).desc).toBe("abcd:2001:db8::192.0.2.1");
+    for (const refused of ["addr:2001:db8:fd00::10.1.2.3", "addr:2a00:fd00::1 ok", `payload: (${base64("addr:2606:4700::10.1.2.3")});`, `(${base64(`deadbeefcafe:${full}`)})`]) {
+      const { r: stopped, desc: written } = await redactOne(refused);
+      expect(stopped.code).toBe(1);
+      expect(written).toBeNull();
+    }
+    // A word glued with no colon leaves a whole run, which keeps the reading it had.
+    const glued = "z2001:db8::10.1.2.3 x2001:4000::10.1.2.3";
+    expect((await redactOne(glued)).desc).toBe(glued);
+  });
+
+  test.each([
+    "tcp:3389:fd12:3456::7",
+    "rdp:3389:fd12:3456::7 connected",
+    "51514:3389:fd12:3456::7",
+    "eth0:2222:fe80::1",
+    "port:2049:fd00::5",
+    "[tcp:3389:fd12:3456::7]:443",
+    "tcp:3389:64:ff9b::a01:203",
+    "conn tcp:2222:3389:fd12:3456::7 refused",
+    "ts:2026:12:31:fe80::1 up",
+    "tcp:3389:22:64:ff9b::a01:203",
+    "tcp:3389:64:ff9b:1::a01:203",
+    "tcp:3389::ffff:0:a00:5",
+  ])("redact label: numbers and a private address after a label are not one global address (%s)", async (text) => {
+    for (const desc of [text, `(${base64(text)})`, [...text].map((c) => `%${c.charCodeAt(0).toString(16)}`).join("")]) {
+      const { r, desc: written } = await redactOne(desc);
+      expect(r.code).toBe(1);
+      expect(written).toBeNull();
+    }
+  });
+
+  test.each([
+    ["tcp:3389:64:ff9b::10.1.2.3", "tcp:3389:64:ff9b::192.0.2.1"],
+    ["tcp:3389::ffff:10.0.0.5", "tcp:3389::ffff:192.0.2.1"],
+    ["tcp:3389:22::ffff:10.0.0.5", "tcp:3389:22::ffff:192.0.2.1"],
+    ["tcp:3389:64:ff9b:1::10.1.2.3", "tcp:3389:64:ff9b:1::192.0.2.1"],
+    ["tcp:3389::ffff:0:10.0.0.5", "tcp:3389::ffff:0:192.0.2.1"],
+    ["nfs:2049::192.168.10.20 mounted", "nfs:2049::192.0.2.1 mounted"],
+  ])("redact label: numbers before a private dotted address after a label leave it rewritten (%s)", async (text, expected) => {
+    expect((await redactOne(text)).desc).toBe(expected);
+    const encoded = await redactOne(`(${base64(text)})`);
+    expect(encoded.r.code).toBe(1);
+    expect(encoded.desc).toBeNull();
+  });
+
+  test("redact label: a whole global address is kept at its longest and not past a further dotted part", async () => {
+    // 45 characters, the longest text of an IPv6 address with a dotted tail.
+    const longest = "x 2001:0db8:0000:0000:0000:ffff:192.168.100.100 y";
+    expect((await redactOne(longest)).desc).toBe(longest);
+    // A dotted part that runs on is no tail of an address, so nothing vouches for it.
+    const runOn = await redactOne("2001:64:face:0:0db8:db8:10.1.2.3.443..5");
+    expect(runOn.r.code).toBe(1);
+    expect(runOn.desc).toBeNull();
+    // A whole global address that holds a mapped-looking part is not rewritten from inside.
+    const whole = "64.2001:64:ff9b::a01:203";
+    expect((await redactOne(whole)).desc).toBe(whole);
+  });
+
+  test("redact label: a mapped address in hex after a glued label is rewritten and the label kept", async () => {
+    const { r, desc } = await redactOne("via:64:ff9b::ac1f:101: refused, src:::ffff:a01:203: refused");
+    expect(r.code).toBe(0);
+    expect(desc).toMatch(/^via:64:ff9b::c000:2[0-9a-f]{2}: refused, src:::ffff:c000:2[0-9a-f]{2}: refused$/);
+  });
+
+  test("redact label: a first group that is a private prefix is not dropped as a label", async () => {
+    const { r, desc } = await redactOne("fd00:2001:db8:1:2:3:4:10.2.3.4: refused");
+    expect(r.code).toBe(0);
+    expect(desc).toBe("fd00:2001:db8:1:2:3:4:192.0.2.1: refused");
+  });
+
+  test("redact label: a private group in a glued label is not taken for a group of the address", async () => {
+    for (const text of ["datafd00:2001:db8::1", "afd12:2001:db8::1 ok"]) {
+      const { r } = await redactOne(text);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("a private IPv6 address run into the text before it");
+    }
+  });
+
+  test("redact label: a private address after a glued label is still rewritten", async () => {
+    const { r, desc } = await redactOne("addr:10.1.2.3 peer:::ffff:10.1.2.3 n:1:2::10.1.2.5");
+    expect(r.code).toBe(0);
+    expect(desc).toBe("addr:192.0.2.1 peer:::ffff:192.0.2.1 n:1:2::192.0.2.2");
+    // A private IPv6 address glued to a label is not rewritten; the final check refuses it.
+    for (const glued of ["src:fd12::10.1.2.4", "x:fe80::1", `payload: (${base64("addr:fd12::10.1.2.4")});`, `payload: (${base64("addr:10.1.2.3")});`]) {
+      const { r: refused, out } = await redactOne(glued);
+      expect(refused.code).toBe(1);
+      expect(existsSync(out)).toBe(false);
+    }
+  });
+
+  test("redact mapped: rewrites a hex mapped or NAT64 address that a colon follows", async () => {
+    const { r, desc } = await redactOne("src ::ffff:a01:203: refused, via 64:ff9b::c0a8:105: and ::ffff:a01:203:");
+    expect(r.code).toBe(0);
+    expect(desc).toBe("src ::ffff:c000:201: refused, via 64:ff9b::c000:202: and ::ffff:c000:201:");
+    // The ::ffff:0: form is not rewritten; the final check refuses it with or without the colon.
+    for (const translated of ["src ::ffff:0:a01:203 refused", "src ::ffff:0:a01:203: refused"]) {
+      const kept = await redactOne(translated);
+      expect(kept.r.code).toBe(1);
+      expect(kept.r.err).toContain("a private IPv4 address in an IPv4-mapped or NAT64 address; nothing written");
+    }
+    // The longer address that a hex digit after the colon makes is global, so it keeps its text.
+    const longer = await redactOne("src ::ffff:a01:203:5 refused");
+    expect(longer.r.code).toBe(0);
+    expect(longer.desc).toBe("src ::ffff:a01:203:5 refused");
+  });
+
+  test("redact mapped: reads a closing double colon as a last group of zero", async () => {
+    const { r, desc } = await redactOne("src 0:0:0:0:0:ffff:a01:: via 64:ff9b:0:0:0:0:c0a8:: and 2001:db8:0:0:0:ffff:a01::");
+    expect(r.code).toBe(0);
+    expect(desc).toBe("src ::ffff:c000:201 via 64:ff9b::c000:202 and 2001:db8:0:0:0:ffff:a01::");
+    for (const address of ["0:0:0:0:0:ffff:a01::", "64:ff9b:0:0:0:0:a01::"]) {
+      for (const text of [`payload: ${base64(`src ${address}`)};`, `policy ${(base64(address).match(/.{1,5}/g) ?? []).join("\n")}`]) {
+        const refused = await redactOne(text);
+        expect(refused.r.code).toBe(1);
+        expect(refused.r.err).toContain("in an IPv4-mapped or NAT64 address inside encoded text; nothing written");
+        expect(existsSync(refused.out)).toBe(false);
+      }
+    }
+  });
+
+  test.each(["::ffff:a01:203: refused", "64:ff9b::a01:203: refused"])("redact mapped: refuses base64 of %s", async (text) => {
+    const { r, out } = await redactOne(`payload: ${base64(`src ${text}`)};`);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("a private IPv4 address in an IPv4-mapped or NAT64 address inside encoded text; nothing written");
+    expect(existsSync(out)).toBe(false);
   });
 
   test("redact order: assigns IPv4 and IPv6 aliases by first sight across forms", async () => {
@@ -1172,6 +1326,364 @@ describe("redaction depth", () => {
     expect(threeLayers.r.code).toBe(0);
     expect(threeLayers.desc).toBe(inBounds);
   });
+
+  // Joining the parts of a split payload drops the whitespace, so a neighbouring word's decoded
+  // bytes stand directly beside the value and can read as part of it.
+  const wrap = (encoded: string, width: number, gap = "\n"): string => (encoded.match(new RegExp(`.{1,${width}}`, "g")) ?? []).join(gap);
+  const unpadded = (bytes: string | Uint8Array): string => Buffer.from(bytes).toString("base64").replace(/=+$/, "");
+  /** A private ip6.arpa name as UTF-16LE bytes, the last `count` of them percent-encoded. */
+  const tailEncoded = (count: number): string => {
+    const bytes = Buffer.from(nibbleName((0xfd12n << 112n) | 5n), "utf16le");
+    return bytes.subarray(0, bytes.length - count).toString("latin1") + percentBytes(bytes.subarray(bytes.length - count));
+  };
+  /** The refusal for one description beside a learned Sysmon GUID, or null when it is written unchanged. */
+  const refusal = (description: string): string | null => {
+    let out: Record<string, unknown>;
+    try {
+      out = redactIntake({ detections: [{ description, sysmon: { process: { process_guid: PROCESS_GUID } } }] }, []);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    expect((out.detections as { description: string }[])[0].description === description).toBe(true);
+    return null;
+  };
+  const IPV4 = /private IPv4 address.* inside encoded text; nothing written$/;
+  const IPV6 = /private IPv6 address.* inside encoded text; nothing written$/;
+  const SID_KIND = /an account SID inside encoded text; nothing written$/;
+  const GUID_KIND = /a Sysmon GUID first field inside encoded text; nothing written$/;
+  const PRIVATE_VALUES: [RegExp, string][] = [
+    [IPV4, "10.0.0.1"],
+    [IPV4, "10.10.10.120"],
+    [IPV4, "192.168.100.100"],
+    [IPV4, "172.16.5.4"],
+    [IPV4, "100.64.0.9"],
+    [IPV4, "169.254.1.1"],
+    [IPV4, "120.10.10.10.in-addr.arpa"],
+    [IPV4, "::ffff:10.1.2.100"],
+    [IPV4, "::ffff:a01:203"],
+    [IPV4, "64:ff9b::a01:2034"],
+    [IPV6, nibbleName((0xfd12n << 112n) | 5n)],
+    [IPV6, "fd00::"],
+    [IPV6, "fe80::1:2345"],
+    [SID_KIND, sid],
+    [GUID_KIND, "789abcde"],
+  ];
+  const BESIDE: ((payload: string) => string)[] = [
+    (payload) => `policy ${payload}`,
+    (payload) => `tool ${payload}`,
+    (payload) => `blocked by firewall policy ${payload}`,
+    (payload) => `and daisy ${payload}`,
+    (payload) => `${payload} Network connection`,
+    (payload) => `${payload} Access denied`,
+    (payload) => `data window ${payload} Message from host`,
+    (payload) => `port 1 ${payload} 99 event`,
+  ];
+
+  test("redact junction: refuses every split of a private value beside words", () => {
+    const wrong: string[] = [];
+    let tried = 0;
+    for (const [kind, value] of PRIVATE_VALUES) {
+      for (const encoded of [base64(value), unpadded(value), unpadded(` ${value}`), unpadded(`at ${value} `)]) {
+        const payloads = Array.from({ length: encoded.length - 1 }, (_, at) => `${encoded.slice(0, at + 1)}\n${encoded.slice(at + 1)}`);
+        for (let width = 3; width <= 9; width++) payloads.push(wrap(encoded, width, width % 2 ? "\r\n" : " \t"));
+        for (const payload of payloads) {
+          for (const beside of BESIDE) {
+            const desc = beside(payload);
+            const why = refusal(desc);
+            tried++;
+            if (why === null || !kind.test(why) || why.includes(value)) wrong.push(`${JSON.stringify(desc)} -> ${why}`);
+          }
+        }
+      }
+    }
+    expect(tried).toBeGreaterThan(15_000);
+    expect(wrong).toEqual([]);
+  });
+
+  // Each form was written unchanged by an earlier reading that tried to tell a value from the text beside it.
+  const md5 = "efe260e4abc57a0551b9519fc5326ebc";
+  test.each<[string, RegExp, string]>([
+    ["a word that decodes to a digit before the value", IPV4, "and daisy MTAuM\nC4wLjE="],
+    ["a longer number run into the value", IPV4, "and daisy MTAuM\nTAuMT\nAuMTI\nw Network connection"],
+    ["encoded text that ends in a digit", IPV4, "cG9ydCAx MTAuM\nC4wLjE"],
+    ["encoded text that ends in a digit and a dot", IPV4, "fn5zdGVwIDEu MTAuM\nC4wLjE"],
+    ["a numbered item before a 172.16 address", IPV4, "fn5pdGVtIDMu MTcyL\njE2LjUuNA"],
+    ["a global IPv6 prefix before the value", IPV4, "fm5ldCAyMDAxOmRiODo6 MTAuM\nC4wLjE"],
+    ["a payload cut one character into a group", IPV4, "MTAuMTAu\nMTAuMTIwO Access denied"],
+    ["a cut payload split off a multiple of four", IPV4, "MTAuMT\nAuMTAuMTIwO Access denied"],
+    ["a cut 172.17 address on three lines", IPV4, "YWJj\r\nMTcyLjE3LjE1Ni4\r\n3O\nDewey"],
+    ["a reverse-lookup suffix after the value", IPV4, `${wrap(unpadded(" 10.0.0.1"), 5)} ${base64(".in-addr.arpa")}`],
+    ["digits that make the reverse name invalid", IPV4, "IDEw\nLjAu\nMC45 OTkuaW4tYWRkci5hcnBh"],
+    ["a digest before a learned GUID field", GUID_KIND, `${unpadded(md5.slice(0, 30))} ${wrap(base64("789abcde"), 5)}`],
+    ["UTF-16LE under percent-encoding after a word", IPV4, `ARCADIA ${wrap(base64(percentBytes(Buffer.from("10.0.0.1", "utf16le"))), 6)}`],
+    ["UTF-16BE under percent-encoding before a word", IPV4, `${wrap(base64(percentBytes(bigEndian("10.10.10.120"))), 9)} ADIABATIC`],
+    ["the same run seen unsplit earlier in the text", IPV4, "policyMTAuMC4wLjE=!policy MTAuMC\n4wLjE="],
+    ["the same split run twice", IPV4, "policyMTAuMC\n4wLjE . policy MTAuMC\n4wLjE"],
+  ])("redact junction: refuses %s", (_name, kind, desc) => {
+    expect(refusal(desc)).toMatch(kind);
+  });
+
+  // A neighbour can decode to bytes that end in "%", which turns the value's first characters into an escape.
+  test.each<[string, RegExp, string]>([
+    ["an IPv4 address with an encoded dot", IPV4, `tool ${wrap(base64("10%2e0.0.1"), 6)}`],
+    ["an IPv6 prefix with encoded colons", IPV6, `tool ${wrap(base64("fd00%3a%3a"), 6)}`],
+    ["a value whose first character joins the neighbour's escape", IPV4, `${base64("~%a")} ${wrap(base64("10%2e0.0.1"), 6)}`],
+    ["UTF-16 with only its zero bytes encoded", IPV4, `${base64("~%a")} ${wrap(base64(Array.from("10.0.0.1", (c) => `${c}%00`).join("")), 7)}`],
+    ["base64 with an encoded pad", IPV6, `tool ${wrap(base64(`${base64("kfd00::1").replaceAll("=", "%3D")}`), 6)}`],
+    ["a UTF-16 nibble name with its zero bytes encoded", IPV6, `${base64("~%a")} ${wrap(base64(Array.from(nibbleName((0xfd12n << 112n) | 5n), (c) => `${c}%00`).join("")), 60)}`],
+    ["a nibble name with encoded dots", IPV6, `${base64("~%a")} ${wrap(base64(nibbleName((0xfd12n << 112n) | 5n).replaceAll(".", "%2e")), 60)}`],
+    ["a learned GUID field with an encoded digit", GUID_KIND, `tool ${wrap(base64("78%39abcde-0001"), 6)}`],
+    ["a neighbour that is itself base64", IPV4, `${base64("AAAAAl")} ${wrap(base64(base64("10%2e0.0.1")), 6)}`],
+    ["a base64 neighbour before a payload wrapped at both layers", IPV4, `${base64("AAAAAl")} ${wrap(base64(wrap(base64("10%2e0.0.1"), 6)), 6)}`],
+    ["a UTF-16 nibble name whose last 56 bytes are encoded, after UTF-16 text", IPV6, `${Buffer.from("xxxx%a", "utf16le").toString("base64")} ${wrap(base64(tailEncoded(56)), 23)}`],
+    ["a UTF-16 nibble name whose last 55 bytes are encoded, one layer down", IPV6, `${base64(base64("1234567%a"))} ${wrap(base64(base64(tailEncoded(55))), 23)}`],
+    ["a nibble name encoded after its first character", IPV6, `${base64("~%a")} ${wrap(base64(`5${percent(nibbleName((0xfd12n << 112n) | 5n).slice(1))}`), 60)}`],
+    ["a value with digits glued after it", IPV4, `tool ${wrap(base64("10%2e0.0.1999"), 6)}`],
+    ["a UTF-16 GUID field with every byte after its first encoded", GUID_KIND, `${base64("~%a")} ${wrap(base64(`7${percentBytes(Buffer.from("789abcde", "utf16le").subarray(1))}`), 6)}`],
+    ["a NAT64 address in hex with encoded colons", IPV4, `tool ${wrap(base64("64%3aff9b%3a%3aa01%3a203"), 6)}`],
+    ["a UTF-16 nibble name with every byte after its first encoded", IPV6, `${base64("~%a")} ${wrap(base64(`5${percentBytes(Buffer.from(nibbleName((0xfd12n << 112n) | 5n), "utf16le").subarray(1))}`), 6)}`],
+    ["the same joined text with its gaps elsewhere", IPV4, "toolMTAlMm\nUwLjAuMQ== . tool MTAlMm\nUwLjAuMQ=="],
+    ["a payload that starts one character into a group", IPV4, `taJ ${wrap(base64("a10%2e0.0.1").slice(1), 6)}`],
+  ])("redact junction: refuses %s after a stray percent sign", (_name, kind, desc) => {
+    expect(refusal(desc)).toMatch(kind);
+  });
+
+  test("redact junction: refuses a split credential whose first characters join a stray percent sign", async () => {
+    const password = "c0ffee-canary-91";
+    const hits = structuredClone(served);
+    const encoded = `tool ${wrap(base64(password.replaceAll("-", "%2d")), 6)}`;
+    hits[0]._source.rule.description = encoded;
+    const out = join(dir, "straddled-credential.json");
+    const r = await run(["--redact", "--out", out], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password }, fetch: fakeOver(hits) });
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("the intake holds the indexer credentials");
+    for (const value of [password, encoded]) expect(r.err).not.toContain(value);
+  });
+
+  test.each([
+    ["a long password in UTF-8", (password: string) => `tool ${wrap(base64(`c0${percent(password.slice(2))}`), 6)}`],
+    ["a long password after a percent sign and one hex digit", (password: string) => `${base64("~%a")} ${wrap(base64(password.replaceAll("q", "%71")), 6)}`],
+    ["a long password in UTF-16", (password: string) => {
+      const bytes = Buffer.from(password, "utf16le");
+      return `${base64("~%a")} ${wrap(Buffer.concat([bytes.subarray(0, 1), Buffer.from(percentBytes(bytes.subarray(1)))]).toString("base64"), 6)}`;
+    }],
+  ])("redact junction: refuses %s whose first characters join a stray percent sign", async (_name, encode) => {
+    const password = `c0${"q".repeat(140)}`;
+    const hits = structuredClone(served);
+    hits[0]._source.rule.description = encode(password);
+    const out = join(dir, "long-credential.json");
+    const r = await run(["--redact", "--out", out], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password }, fetch: fakeOver(hits) });
+    expect(r.code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect(r.err).toContain("the intake holds the indexer credentials");
+  });
+
+  test("redact junction: a long password does not make harmless escaped text cost more", async () => {
+    // Every escape here ends in the password's first character, and none begins the password.
+    const password = `a${"q".repeat(999)}`;
+    const hits = structuredClone(served);
+    const desc = `tool ${wrap(base64("%2a".repeat(5000)), 76)}`;
+    hits[0]._source.rule.description = desc;
+    const r = await run(["--redact", "--stdout"], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password }, fetch: fakeOver(hits), decodeWorkLimit: 300 * desc.length });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(JSON.stringify(desc).slice(1, -1));
+  });
+
+  test("redact junction: the search for a credential after a percent sign is linear, charged and exact", async () => {
+    const live = async (password: string, desc: string, decodeWorkLimit?: number) => {
+      const hits = structuredClone(served);
+      hits[0]._source.rule.description = desc;
+      return run(["--redact", "--stdout"], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password }, fetch: fakeOver(hits), decodeWorkLimit });
+    };
+    // Each escape is followed by text that repeats 6,000 characters of the password and then differs.
+    const repeated = `tool ${wrap(base64("%61".repeat(10000)), 76)}`;
+    const kept = await live(`61${"a".repeat(6000)}c`, repeated, 300 * repeated.length);
+    expect(kept.code).toBe(0);
+    expect(kept.out).toContain(JSON.stringify(repeated).slice(1, -1));
+    // A password that can begin at an escape costs the search, and one that cannot costs nothing more.
+    const small = `tool ${wrap(base64("%61".repeat(400)), 76)}`;
+    const least = async (password: string): Promise<number> => {
+      let [low, high] = [0, 1024 * small.length];
+      while (high - low > 1) {
+        const mid = (low + high) >> 1;
+        if ((await live(password, small, mid)).code === 0) high = mid;
+        else low = mid;
+      }
+      return high;
+    };
+    expect(await least("61zzzz-canary")).toBeGreaterThan(await least("zzzzzz-canary"));
+    // Text that shares all but the last character with the password is not the password.
+    expect((await live("c0ffee-canary-91", `tool ${wrap(base64("c0ffee%2dcanary%2d92"), 6)}`)).code).toBe(0);
+    // A credential of any length is found, with every character after its first two encoded.
+    const long = `c0${"q".repeat(6000)}`;
+    const refused = await live(long, `${base64("~%a")} ${wrap(base64(long.replaceAll("q", "%71")), 6)}`);
+    expect(refused.code).toBe(1);
+    expect(refused.out).toBe("");
+    expect(refused.err).toContain("the indexer credentials inside encoded text");
+  });
+
+  // The rest of a credential counts only directly after an escape whose digits begin it, and
+  // every place it occurs is tried, overlapping ones included.
+  test.each([
+    ["the rest of the credential with no escape before it", "c0ffee-canary-91", "x ffee%2dcanary-91 %41 y", 0],
+    ["the rest of the credential after an escape with other digits", "c0ffee-canary-91", "%41ffee%2dcanary-91", 0],
+    ["the credential after an earlier copy of its rest", "c0ffee-canary-91", "x ffee%2dcanary-91 %c0ffee%2dcanary-91", 1],
+    ["the credential where its rest overlaps an earlier copy", "62xbxb", "x%62xb%78b", 1],
+    ["the credential where its rest begins inside a failed match", "78xxy", "%78x%78y", 1],
+    ["the credential with an escape in upper-case hex", "4d-canary-0099", "x%4d%2Dcanary-0099", 1],
+    ["the credential whose first digits are upper case", "4D-canary-0099", "x%4D%2dcanary-0099", 1],
+    ["an escape whose digits differ from the credential's in case", "4d-canary-0099", "x%4D%2dcanary-0099", 0],
+    ["a credential with a character outside ASCII after its first digits", "4d\u00e9-canary-0099", "x%4d\u00e9%2dcanary-0099", 1],
+  ])("redact junction: after a percent sign, %s", async (_name, password, text, code) => {
+    const hits = structuredClone(served);
+    hits[0]._source.rule.description = `tool ${wrap(base64(text), 6)}`;
+    const r = await run(["--redact", "--stdout"], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password }, fetch: fakeOver(hits) });
+    expect(r.code).toBe(code);
+    if (code) expect(r.err).toContain("the indexer credentials inside encoded text");
+  });
+
+  test("redact junction: every spelling of the credential is searched for after a percent sign", async () => {
+    // The password holds a quote, so its JSON spelling differs from it and is a second spelling.
+    const rest = [...'\\"ffee-canary-91'].map((c) => `%${c.charCodeAt(0).toString(16)}`).join("");
+    const hits = structuredClone(served);
+    hits[0]._source.rule.description = `tool ${wrap(base64(`x%c0${rest}`), 20)}`;
+    const r = await run(["--redact", "--stdout"], { env: { ...liveEnv, WAZUH_INDEXER_PASS: 'c0"ffee-canary-91' }, fetch: fakeOver(hits) });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the indexer credentials inside encoded text");
+  });
+
+  // Each is refused through one alternative of a pattern that no other test reached.
+  test.each([
+    ["a link-local IPv4 address in mapped hex", "x1 OjpmZmZmOmE5\nZmU6MTAx MTEx"],
+    ["a shared-range IPv4 address in mapped hex", "x1 OjpmZmZmOjY0\nNDA6MTAx MTEx"],
+    ["a reverse-lookup name after a stray percent sign", "eiVh NyUyZTAlMmUwJTJlMTAlMmVpbi1hZGRyJTJlYXJw\nYQ"],
+    ["the same name with its hyphen encoded", "eiVh NyUyZTAlMmUwJTJlMTAlMmVpbiUyZGFkZHIlMmVh\ncnBh"],
+  ])("redact junction: refuses %s", async (_name, desc) => {
+    const { r, desc: written } = await redactOne(desc);
+    expect(r.code).toBe(1);
+    expect(written).toBeNull();
+  });
+
+  // Each form is found only by the check with no boundary rules, in one view of the joined text.
+  test.each([
+    ["a GUID first field with an encoded character, in the percent-decoded text", GUID_KIND, "YWI Nzg5JTYx\nYmNkZWFi"],
+    ["a GUID first field as UTF-16 with its zero bytes encoded", GUID_KIND, wrap(base64(Array.from("ab789abcdeab", (c) => `${c}%00`).join("")), 6)],
+    ["a translated mapped address with text glued around it", IPV4, `9 ${wrap(base64("::ffff:0:a01:203ab"), 12)}`],
+    ["a mapped high group before a double colon with text glued around it", IPV4, wrap(base64("9::ffff:a01::9z"), 5)],
+  ])("redact junction: refuses %s", (_name, kind, desc) => {
+    expect(refusal(desc)).toMatch(kind);
+  });
+
+  test("redact junction: keeps wrapped and split base64 that holds nothing private-looking", () => {
+    const texts = [
+      "peer 203.0.113.7 answered from 2001:db8::1 on port 443",
+      "sha1 d3486ae9136e7856bc42212385ea797094475802 oid 1.3.6.1.4.1.311.21.20 version 4.14.9",
+      "7.113.0.203.in-addr.arpa and 198.51.100.64 and 192.0.2.10 and 100.63.255.255 and 172.32.0.1",
+      "Mozilla/5.0 (Windows NT 6.3; Win64; x64) AppleWebKit/537.36 Chrome/119.0.6045.160",
+      `${md5} ::ffff:c000:207 64:ff9b::c633:6407 2001:db8:fb00:1:2:3:4:5`,
+    ];
+    const refused: string[] = [];
+    let tried = 0;
+    for (const text of texts) {
+      for (const encoded of [base64(text), unpadded(Buffer.from(text, "utf16le")), base64(base64(text)), base64(percent(text))]) {
+        for (let width = 4; width <= 76; width += width < 20 ? 1 : 7) {
+          for (const beside of BESIDE) {
+            const why = refusal(beside(wrap(encoded, width, "\r\n")));
+            tried++;
+            if (why !== null) refused.push(`${text} at ${width}: ${why}`);
+          }
+        }
+      }
+    }
+    expect(tried).toBeGreaterThan(3_000);
+    expect(refused).toEqual([]);
+    // Read whole, an unsplit run still follows the boundary rules of plain text.
+    for (const whole of ["x 110.0.0.1", "2001:db8:ffff:fd00:0:0:10.1.2.3", "build 5.10.0.0.1"]) expect(refusal(`payload: ${base64(whole)}`)).toBeNull();
+  });
+
+  // Ruling of 2026-12-30: a private-looking piece inside split base64 is refused, public or not.
+  test.each<[string, RegExp, string]>([
+    ["a public address that ends like a private one", /looks like a private IPv4 address inside encoded text/, "policy eCAx\nMTAuMC\n4wLjE= event"],
+    ["an unsplit run beside a word", /looks like a private IPv4 address inside encoded text/, `policy ${base64("x 110.0.0.1")}`],
+    ["a browser version", /looks like a private IPv4 address inside encoded text/, wrap(base64("Mozilla/5.0 Chrome/110.0.0.0 Safari/537.36"), 20)],
+    ["a global IPv6 address with a private-looking group", /looks like a private IPv6 address inside encoded text/, `policy ${base64("from 2001:db8:fd00:1:2:3:4:5")}`],
+    ["a global IPv6 address with a private dotted tail", IPV4, `policy ${base64("2001:db8:ffff:fd00:0:0:10.1.2.3")}`],
+    ["a public reverse name that starts like a private one", /looks like a private IPv4 address inside encoded text/, wrap(base64("ptr 10.0.0.1.in-addr.arpa"), 12)],
+    ["a mapped address inside a longer run of groups", /looks like a private IPv4 address in an IPv4-mapped or NAT64 address inside encoded text/, wrap(base64("2001:db8:0:ffff:a01:203:1:2"), 12)],
+  ])("redact junction: refuses %s inside split base64", (_name, kind, desc) => {
+    expect(refusal(desc)).toMatch(kind);
+  });
+
+  test("redact junction: without --redact a split payload costs exactly the work it did", async () => {
+    const hit = structuredClone(served[0]) as unknown as { _source: { rule: { description: string } } };
+    hit._source.rule.description = "blocked by firewall policy MTkyLjE\n2OC4xLjEw Message from host";
+    const live = (decodeWorkLimit: number): Promise<Ran> => run(["--stdout"], { env: liveEnv, decodeWorkLimit, fetch: fakeOver([hit as unknown as Hit]) });
+    // 6,436 is the measured cost of this alert before joined runs were read without boundary rules.
+    expect((await live(6_436)).code).toBe(0);
+    const under = await live(6_435);
+    expect(under.code).toBe(1);
+    expect(under.err).toContain("encoded text exceeds the decoding work limit");
+  });
+
+  test("redact junction: reading again after a stray percent sign is charged to the shared ceiling", async () => {
+    const prose = "The collector recorded authentication failures before the administrator restarted the service.";
+    const desc = `body ${wrap(base64(percent(prose)), 76)} end`;
+    // 39,879 is the measured cost of this record; the same record cost 32,130 before joined runs were read this way.
+    const ok = await redactOne(desc, [], undefined, { decodeWorkLimit: 39_879 });
+    expect(ok.r.code).toBe(0);
+    expect(ok.desc).toBe(desc);
+    const { r, out } = await redactOne(desc, [], undefined, { decodeWorkLimit: 39_878 });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("encoded text exceeds the decoding work limit");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("redact junction: percent-heavy text is written at every wrap width", () => {
+    const prose = "The collector recorded authentication failures before the administrator restarted the service.";
+    const escaped = percent(`${prose} `.repeat(380));
+    for (const width of [76, 40, 24, 8, 4]) expect(refusal(wrap(base64(escaped), width))).toBeNull();
+    // Wrapped base64 of wrapped base64 of fully escaped lines once ended on the work limit.
+    const lines = Array.from({ length: 75 }, (_, i) => `application inventory information collected successfully ${i}\n`).join("");
+    expect(refusal(wrap(base64(wrap(base64(percent(lines)), 76)), 76))).toBeNull();
+    // Three layers with one line break each, or a word before each, over escaped UTF-16 text.
+    const once = (text: string): string => { const encoded = base64(text); return `${encoded.slice(0, 76)}\n${encoded.slice(76)}`; };
+    const wide = percentBytes(Buffer.from(lines, "utf16le"));
+    expect(refusal(once(once(once(wide))))).toBeNull();
+    expect(refusal(`body ${base64(`body ${base64(`body ${base64(wide)}`)}`)}`)).toBeNull();
+    // Escaped text that still decodes after one layer: base64 text, and prose escaped twice.
+    expect(refusal(wrap(base64(percent(base64(prose.repeat(300)))), 76))).toBeNull();
+    expect(refusal(wrap(base64(percent(percent(prose.repeat(40)))), 76))).toBeNull();
+  });
+
+  test("redact junction: escaped prose in split base64 stays under 300 work units per character", async () => {
+    const prose = "The collector recorded authentication failures before the administrator restarted the service.";
+    for (const width of [76, 8]) {
+      const desc = wrap(base64(percent(`${prose} `.repeat(60))), width);
+      const { r } = await redactOne(desc, [], undefined, { decodeWorkLimit: 300 * desc.length });
+      expect(r.code).toBe(0);
+    }
+  });
+
+  test("redact junction: a run kept when it stands alone is read again when it comes back joined", () => {
+    const run = base64("x 110.0.0.1");
+    const [head, tail] = [run.slice(0, 8), run.slice(8)];
+    expect(refusal(`(${run})`)).toBeNull();
+    expect(refusal(`(${run}) then: ${head} ${tail}`)).toMatch(IPV4);
+    expect(refusal(`${head} ${tail} then: (${run})`)).toMatch(IPV4);
+  });
+
+  test("redact junction: a dense block of one-character lines stays fast", () => {
+    const dense = Array.from({ length: 2 }, (_, i) => `${"M\nC\n4\n6\n".repeat(62_499)}AAAA${i}!!!`).join("");
+    expect(dense.length).toBeGreaterThanOrEqual(1_000_000);
+    const start = performance.now();
+    const why = refusal(dense);
+    const elapsed = performance.now() - start;
+    expect(why).toBeNull();
+    // About 85 ms before joined runs were read without boundary rules.
+    expect(elapsed).toBeLessThan(1_000);
+  });
 });
 
 // *--- Encoded Credentials ---*
@@ -1263,5 +1775,235 @@ describe("encoded indexer credentials", () => {
     expect(r.err).not.toContain(PW);
     expect(r.err).not.toContain(base64(PW));
     expect(r.err).not.toContain(encoded);
+  });
+
+  test.each([
+    ["a line feed", "\n"],
+    ["a carriage return and line feed", "\r\n"],
+    ["a tab", "\t"],
+  ])("encoded credential: a validation diagnostic suppresses base64 split by %s", async (_name, gap) => {
+    const token = base64(`${liveEnv.WAZUH_INDEXER_USER}:${PW}`);
+    const split = (text: string): string => (text.match(/.{1,6}/g) ?? []).join(gap);
+    // The diagnostic quotes the value as JSON, so the gap arrives as a backslash and a letter.
+    for (const encoded of [split(base64(PW)), split(base64(token)), split(PW), `corp${gap}${split(base64(PW))}`, `abc${gap}${base64(PW)}`, `a${gap}${base64(PW)}`]) {
+      const delta = join(dir, "split-delta.json");
+      writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: encoded, status: "new" }] }));
+      const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: liveEnv });
+      expect(r.code).toBe(1);
+      expect(r.out).toBe("");
+      expect(r.err).toBe("wazuh: [redacted]\n");
+    }
+  });
+
+  test.each(["\n", "\t", "\r\n"])("encoded credential: a validation diagnostic suppresses a password split after its own backslash (%j)", async (gap) => {
+    const password = "alpha\\beta98";
+    const delta = join(dir, "backslash-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: `alpha\\${gap}beta98`, status: "new" }] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toBe("wazuh: [redacted]\n");
+  });
+
+  // The validator prints a pattern failure and an unexpected key raw, not as JSON.
+  test.each(["\n", " ", "\x7f", "\u0085", "\u200b", "\ufe0f", "\u034f", "\u3164", "\u2800", "\u{e0100}", "\u0301", "\u0600", "\ue000"])("encoded credential: a value printed raw does not carry a split password (%j)", async (gap) => {
+    for (const [password, split] of [["alpha\\beta98-canary", `alpha\\${gap}beta98-canary`], ["alpha\\beta98-canary", `alpha\\be${gap}ta98-canary`], ["pw-canary-7f3a9c", `pw-${gap}canary-7f3a9c`]]) {
+      const change = { host: "corp01", port: 1, proto: "tcp", status: "new" };
+      for (const body of [{ markdown: "", baseline: split, changes: [change] }, { markdown: "", baseline: null, changes: [{ ...change, [split]: 1 }] }, { markdown: "", baseline: null, changes: [{ ...change, status: split }] }]) {
+        const delta = join(dir, "raw-delta.json");
+        writeFileSync(delta, JSON.stringify(body));
+        const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+        expect(r.code).toBe(1);
+        expect(r.out).toBe("");
+        expect(r.err).toBe("wazuh: [redacted]\n");
+      }
+    }
+  });
+
+  // One rejected value in a recon delta, placed where the validator quotes it as JSON (status,
+  // proto) or prints it raw (baseline, an unexpected key).
+  const rejected = async (password: string, where: string, value: string): Promise<string> => {
+    const change: Record<string, unknown> = { host: "corp01", port: 1, proto: "tcp", status: "new" };
+    if (where === "key") change[value] = 1;
+    else if (where !== "baseline") change[where] = value;
+    const delta = join(dir, "rejected-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: where === "baseline" ? value : null, changes: [change] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    return r.err;
+  };
+  const ASTRAL = "zz\u{1f600}-canary-9";
+  const HALVES = "zz\ud83d\n\ude00-canary-9";
+  // The England flag: one visible character above U+FFFF and six tag characters, which are not printed.
+  const FLAG = "zz\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}-canary-9";
+  const every = (text: string, n: number, gap: string): string => (text.match(new RegExp(`[^]{1,${n}}`, "g")) ?? []).join(gap);
+  const wide = (text: string): string => Buffer.from(text, "utf16le").toString("base64");
+
+  // A break inside a character above U+FFFF leaves its two UTF-16 halves apart.
+  test.each([
+    ["quoted as JSON", ASTRAL, "status", HALVES],
+    ["printed raw", ASTRAL, "baseline", HALVES],
+    ["an unexpected key", ASTRAL, "key", HALVES],
+    ["a no-break space between the halves", ASTRAL, "baseline", "zz\ud83d\u00a0\ude00-canary-9"],
+    ["base64 of the UTF-16 bytes", ASTRAL, "baseline", Buffer.from(HALVES, "utf16le").toString("base64")],
+    ["base64 of the UTF-16 bytes, split", ASTRAL, "status", (Buffer.from(HALVES, "utf16le").toString("base64").match(/.{1,8}/g) ?? []).join("\u00a0")],
+    ["cut every three units", ASTRAL, "status", (ASTRAL.match(/[^]{1,3}/g) ?? []).join("\n")],
+    ["a password of such characters only", "\u{1f600}\u{1f601}\u{1f602}\u{1f603}", "status", "\u{1f600}\ud83d\n\ude01\u{1f602}\u{1f603}"],
+    ["a break between two whole ones", "\u{1f600}\u{1f601}\u{1f602}\u{1f603}", "status", "\u{1f600}\u{1f601}\n\u{1f602}\u{1f603}"],
+    ["a break inside one and a lone half elsewhere", ASTRAL, "status", "zz\ud83d\n\ude00-can\ud83dary-9"],
+    ["a break inside one, in base64 of the UTF-16 bytes with a lone half elsewhere", ASTRAL, "baseline", Buffer.from("zz\ud83d\u00a0\ude00-can\ude00ary-9", "utf16le").toString("base64")],
+    // An unprinted character above U+FFFF is removed once a break inside it is mended.
+    ["a flag cut every three units, in base64 of the UTF-16 bytes", FLAG, "baseline", wide(every(FLAG, 3, "\n"))],
+    ["a flag cut every three units by a no-break space, quoted", FLAG, "status", wide(every(FLAG, 3, "\u00a0"))],
+    ["a flag cut every three units, percent-encoded UTF-16 bytes", FLAG, "key", [...Buffer.from(every(FLAG, 3, "\n"), "utf16le")].map((b) => `%${b.toString(16).padStart(2, "0")}`).join("")],
+    ["a flag cut every three units, as it stands", FLAG, "status", every(FLAG, 3, "\n")],
+    ["a flag with one break inside a tag character", FLAG, "baseline", wide(FLAG.replace("\u{e0067}", "\udb40\n\udc67"))],
+    ["an ideograph and its variation selector, each broken", "\u{20bb7}\u{e0100}\u91ce canary-9", "baseline", wide(every("\u{20bb7}\u{e0100}\u91ce canary-9", 1, "\n"))],
+    ["a visible and a private-use character, each broken", "zz\u{1f600}\u{f0001} canary", "baseline", wide(every("zz\u{1f600}\u{f0001} canary", 1, "\n"))],
+    ["a whole character and two lone halves elsewhere", ASTRAL, "status", "zz\u{1f600}-ca\ud83d\n\ude00nary-9"],
+    ["a break inside the character and one inside a percent escape", ASTRAL, "status", "zz\ud83d\n\ude00-can%6\n1ry-9"],
+    ["a break inside the character and two lone first halves, in base64", ASTRAL, "baseline", wide("zz\ud83d\n\ude00-c\ud83da\ud83dnary-9")],
+    // Two lone halves round a break are read as separators too, as they were before.
+    ["two lone halves as the split", "pw-canary-7f3a9c", "status", "pw-ca\ud83d\n\ude00nary-7f3a9c"],
+    ["two lone halves as the split, printed raw", "pw-canary-7f3a9c", "key", "pw-ca\ud83d\u200b\ude00nary-7f3a9c"],
+    ["two lone halves as the split, in base64", "pw-canary-7f3a9c", "baseline", Buffer.from("pw-ca\ud83d\n\ude00nary-7f3a9c", "utf16le").toString("base64")],
+    ["base64 split by two lone halves round a break", "pw-canary-7f3a9c", "baseline", (base64("pw-canary-7f3a9c").match(/.{1,8}/g) ?? []).join("\ud83d\n\ude00")],
+    ["one lone half as the split", "pw-canary-7f3a9c", "status", "pw-ca\ud83dnary-7f3a9c"],
+    ["one lone second half as the split", "pw-canary-7f3a9c", "key", "pw-ca\ude00nary-7f3a9c"],
+    ["an unassigned character as the split", "pw-canary-7f3a9c", "status", "pw-ca\u0378nary-7f3a9c"],
+  ])("encoded credential: a break inside a character above U+FFFF does not carry the password (%s)", async (_name, password, where, value) => {
+    expect(await rejected(password, where, value)).toBe("wazuh: [redacted]\n");
+  });
+
+  test("encoded credential: a harmless value beside a password with a character above U+FFFF is printed", async () => {
+    for (const value of ["plain \u{1f600} text", "zz\ud83d-canary", "\ude00-canary-9 alone"]) expect(await rejected(ASTRAL, "baseline", value)).toContain("root.recon_delta.baseline");
+  });
+
+  // Each reading of the message is needed by one of these: as it stands or with its JSON quoting
+  // undone, and each of those with its unprinted characters kept or removed.
+  test.each([
+    ["quoted base64 split by a form feed", "pw-canary-7f3a9c", "status", (base64("pw-canary-7f3a9c").match(/.{1,8}/g) ?? []).join("\f")],
+    ["quoted base64 split by NUL", "pw-canary-7f3a9c", "proto", (base64("pw-canary-7f3a9c").match(/.{1,8}/g) ?? []).join("\0")],
+    ["a quoted line feed inside a percent escape", "pw-canary-7f3a9c", "status", "%70%77%2d%63%61%6\ne%61%72%79%2d%37%66%33%61%39%63"],
+    ["a raw line feed inside a percent escape, beside the password's backslash", "alpha\\beta98-canary", "key", "alpha\\be%7\n4a98-canary"],
+    ["a raw stray percent sign, then a space", "c0\\beta-canary", "key", "5% c0\\beta%2dcanary"],
+    ["a quoted stray percent sign, a space and a line feed", "c0be-canary-1", "status", "5% c0\nbe%2dcanary-1"],
+    ["base64 of a spaced password with a line feed for a space", "correct horse battery", "baseline", base64("correct horse\nbattery")],
+    ["base64 of the password's JSON spelling, split", 'say "hi there', "baseline", base64('say \\"hi\nthere')],
+    ["a quoted escape character as the split", "pw-canary-7f3a9c", "status", "pw-ca\x1bnary-7f3a9c"],
+    ["an upper-case \\u escape written out", "pw-canary-7f3a9c", "key", "pw-ca\\u000Anary-7f3a9c"],
+    ["a backslash before a raw line feed", "pw-canary-7f3a9c", "baseline", "pw-ca\\\nnary-7f3a9c"],
+    // The three readings of text that holds a half. Each row needs one of them, or one part of it.
+    ["a broken tag inside a broken emoji, beside a whole break", ASTRAL, "status", "zz\ud83d\n\ude00-ca\ud83d\udb40\n\udc67\ude00nary-9"],
+    ["the same in decoded UTF-16 text", ASTRAL, "baseline", wide("zz\ud83d\n\ude00-ca\ud83d\udb40\n\udc67\ude00nary-9")],
+    ["an unassigned character above U+FFFF, broken", "zz\u{1f600}\u{e0080} canary", "baseline", wide(every("zz\u{1f600}\u{e0080} canary", 1, "\n"))],
+    ["a combining mark above U+FFFF, broken", "zz\u{1f600}\u{1e000} canary", "baseline", wide(every("zz\u{1f600}\u{1e000} canary", 1, "\n"))],
+    ["a password of invisible characters above U+FFFF, each broken", "\u{e0067}".repeat(4), "baseline", wide(every("\u{e0067}".repeat(4), 1, "\n"))],
+    ["a percent sign before a broken tag, and a broken escape", "c0be-canary-1", "baseline", "5%\udb40\n\udc67c0be%2\ndcanary-1"],
+    ["a percent sign before a broken tag, and a lone half inside an escape", "c0be-canary-1", "baseline", "5%\udb40\n\udc67c0be%\ud83d2dcanary-1"],
+    ["a lone half, and a broken emoji that is not the password's", "pw-canary-7f3a9c", "status", "pw-\ud83dca\ud83d\n\ude00nary-7f3a9c"],
+    ["an unassigned character that is not ignorable, broken", "zz\u{1f600}\u{40000} canary", "baseline", wide(every("zz\u{1f600}\u{40000} canary", 1, "\n"))],
+    ["a format character above U+FFFF, broken", "zz\u{1f600}\u{110bd} canary", "baseline", wide(every("zz\u{1f600}\u{110bd} canary", 1, "\n"))],
+    ["the password's own percent sign before a broken tag", "c0%41x-canary", "baseline", "c%0\nA0%\udb40\n\udc6741x-canary"],
+  ])("encoded credential: every reading of a diagnostic is needed (%s)", async (_name, password, where, value) => {
+    expect(await rejected(password, where, value)).toBe("wazuh: [redacted]\n");
+  });
+
+  test("encoded credential: harmless nested base64 in a diagnostic is read within its work ceiling and printed", async () => {
+    const prose = "The agent on the file server reported a login failure for the service account at noon. ".repeat(3200);
+    expect(await rejected("pw-canary-7f3a9c", "baseline", base64(base64(prose)))).toContain("root.recon_delta.baseline");
+  });
+
+  test("the serialized intake is checked for a credential that spans JSON syntax", async () => {
+    // The password is the end of one value, the syntax after it and the start of the next key.
+    const r = await run(["--stdout", "--source", "pw-canary"], { env: { ...liveEnv, WAZUH_INDEXER_PASS: 'pw-canary",\n  "consumer' }, fetch: fakeOver(served) });
+    expect(r.code).toBe(1);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("the intake holds the indexer credentials");
+  });
+
+  test("encoded credential: a password of unprinted characters only does not empty every diagnostic", async () => {
+    expect(await rejected("\u00a0".repeat(8), "baseline", "harmless value")).toContain("root.recon_delta.baseline");
+  });
+
+  // The scrub fails closed: a password counts with its own blanks removed, so a message that
+  // holds its other characters in a row is replaced too, and never left empty for that.
+  test.each([
+    ["abc def ghi", "abcdefghi", true],
+    ["abc def ghi", "abc d\nef ghi", true],
+    ["correct horse battery", "correct horse\nbattery", true],
+    ["correct horse battery", "correct\thorse\u00a0battery", true],
+    ["correct horse battery", "correct horse", false],
+    ["a       ", "harmless value", true],
+    ["m a t c h", "harmless value", true],
+    ["pw-canary-7f3a9c", "pw-ca%0Anary-7f3a9c", true],
+    ["pw-canary-7f3a9c", base64("pw-ca\nnary-7f3a9c"), true],
+    ["pw-canary-7f3a9c", base64("pw-ca\u200bnary-7f3a9c"), true],
+    ["redacted", "harmless value", false],
+    // Removing the blanks first would glue the word to the run, so the message is also read as it stands.
+    ["pw-canary-7f3a9c", `tool ${base64("pw-canary-7f3a9c")}`, true],
+    ["ab7f-canary-0099", `tool ${base64("ab%37%66%2d%63%61%6e%61%72%79%2d%30%30%39%39")}`, true],
+    // A password of blanks only has no other characters to look for, so it is looked for as it is.
+    ["\u00a0\u00a0\u00a0\u00a0", base64("a\u00a0\u00a0\u00a0\u00a0b"), true],
+  ])("encoded credential: a password of %j and a rejected value of %j", async (password, baseline, hidden) => {
+    const delta = join(dir, "spaced-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline, changes: [] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+    expect(r.code).toBe(1);
+    if (hidden) expect(r.err).toBe("wazuh: [redacted]\n");
+    else expect(r.err).toContain("root.recon_delta.baseline");
+  });
+
+  // An encoding of the password cut by a character the reader does not join across, or by a
+  // break inside a percent escape, is mended before it is decoded.
+  test.each(["\u00a0", "\f", "\v", "\0", "\x7f", "\u0085", "\u200b", "\u2028", "\u3000", "\ufeff", "\ufe0f", "\u3164"])("encoded credential: an encoding of the password split by %j is not printed", async (gap) => {
+    const password = "pw-canary-7f3a9c";
+    const percent = [...password].map((c) => `%${c.charCodeAt(0).toString(16)}`).join("");
+    const cut = (s: string, n: number): string => (s.match(new RegExp(`.{1,${n}}`, "gs")) ?? []).join(gap);
+    const token = base64(`${liveEnv.WAZUH_INDEXER_USER}:${password}`);
+    const values = [cut(base64(password), 8), cut(base64(Buffer.from(password, "utf16le").toString("latin1")), 5), cut(percent, 20), cut(percent, 16), cut(base64(percent), 7), cut(base64(base64(password)), 9), cut(token, 6)];
+    for (const [i, value] of values.entries()) {
+      const delta = join(dir, `split-${i}.json`);
+      writeFileSync(delta, JSON.stringify({ markdown: "", baseline: value, changes: [] }));
+      const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+      expect(r.code).toBe(1);
+      expect(r.err).toBe("wazuh: [redacted]\n");
+    }
+  });
+
+  test("encoded credential: an ordinary break inside a percent escape of the password is not printed", async () => {
+    const password = "pw-canary-7f3a9c";
+    const percent = [...password].map((c) => `%${c.charCodeAt(0).toString(16)}`).join("");
+    for (const gap of ["\n", "\t", "\r", " "]) for (const at of [16, 17]) {
+      const delta = join(dir, "escape-break.json");
+      writeFileSync(delta, JSON.stringify({ markdown: "", baseline: percent.slice(0, at) + gap + percent.slice(at), changes: [] }));
+      const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: password } });
+      expect(r.err).toBe("wazuh: [redacted]\n");
+    }
+  });
+
+  test("encoded credential: a base64 run too long to decode is not printed", async () => {
+    const delta = join(dir, "oversized-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: base64(`${"x".repeat(1_572_867)}pw-canary-7f3a9c`), changes: [] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: "pw-canary-7f3a9c" } });
+    expect(r.code).toBe(1);
+    expect(r.err).toBe("wazuh: [redacted]\n");
+  });
+
+  test("encoded credential: nothing is printed when the replacement line itself holds the password", async () => {
+    const delta = join(dir, "fallback-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: "was redacted", changes: [] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: { ...liveEnv, WAZUH_INDEXER_PASS: "redacted" } });
+    expect(r.code).toBe(1);
+    expect(r.err).toBe("");
+  });
+
+  test("encoded credential: a validation diagnostic with escaped line breaks and no credential is printed", async () => {
+    const delta = join(dir, "plain-delta.json");
+    writeFileSync(delta, JSON.stringify({ markdown: "", baseline: null, changes: [{ host: "corp01", port: 1, proto: "first\nsecond\tthird", status: "new" }] }));
+    const r = await run(["--replay", SAMPLE, ...SAMPLE_END, "--stdout", "--recon-delta", delta], { env: liveEnv });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(String.raw`first\nsecond\tthird`);
   });
 });

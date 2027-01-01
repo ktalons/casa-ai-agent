@@ -130,8 +130,9 @@ become `192.0.2.n` and private IPv6 addresses `2001:db8::n` in order of first si
 SIDs become `S-1-5-21-0-0-n`, and each `--alias <host>=<alias>` is applied as a whole word.
 The producer learns machine-derived first fields from typed Sysmon process and parent process
 GUIDs. It zeroes each learned value wherever it appears as an eight-hex-digit token bounded by
-the start or end of the string or by characters other than ASCII letters and digits. If anything
-private survives, the producer writes nothing and names the field.
+the start or end of the string or by characters other than ASCII letters and digits. If the
+final check finds a private value in a form it reads, the producer writes nothing and names the
+field. The forms it does not read are listed below.
 
 `--redact` supplements an output root outside any public tree. It rewrites plain addresses,
 reverse-lookup names, and private tails in IPv4-mapped and NAT64 addresses. The final check
@@ -145,15 +146,105 @@ views share one work ceiling. The ceiling is 1024 work units per UTF-16 code uni
 output strings and keys before decoding, with a floor of 16,777,216 work units. A refusal
 writes nothing.
 
-The reader does not decode a fifth layer, hex, compressed text, or IIS `%u` escapes. A base64 run glued to a prefix that decodes to a digit immediately before
-an address can hide that address even after realignment. A single base64-alphabet run over
-2 MiB after whitespace removal is outside the decode limit. Redaction refuses that run.
-The live credential check without `--redact` skips decoding it and refuses only if it finds
-a credential or exceeds the work ceiling. 6to4-style embedded addresses are outside redaction
-coverage.
-Read an intake before it goes anywhere public. Pick an `<output-root>` outside any
-tracked public path, and set CASA's `output_root` plugin option to the same directory (below),
-so briefs and drafts land there too.
+Base64 text separated from other base64-alphabet text only by spaces, tabs, carriage returns or
+line feeds is read part by part and also as one run with that whitespace removed, because the
+parts may be one split payload. A word, a number or a second run counts as a part, and a part
+shorter than eight characters is read only inside the joined run. A run that ends in padding does
+not join the text after it. In the joined text the reader cannot tell a neighbour's decoded bytes
+from the value's own characters. So there, and in everything decoded from it, a second check with
+no boundary rules runs beside the checks of plain text. Under `--redact` it refuses on text that
+looks like a private IPv4 address; a private IPv6 group followed by a colon and then a hex digit
+or a second colon; a learned GUID first field; a reverse-lookup name of four labels whose last
+three are a private network; or the hex form of a private IPv4 address after a mapped or NAT64
+prefix. What sits beside the text does not matter. An account SID and a full reverse-lookup name
+of a private IPv6 address are found there by the checks of plain text.
+
+This refuses some harmless text when it sits in base64 that is split, or after a word. Examples
+are a public IPv4 address whose first octet ends in `10`, which reads as a private address from
+its second digit, a version number or object identifier with such a piece, a global IPv6 address
+with a group in a private range, and a digest that holds a learned GUID first field. An unsplit
+run with no base64-alphabet text before or after it keeps the boundary rules of plain text.
+
+A neighbour's decoded bytes can end in a percent sign, which turns the first characters of the
+value into an escape. In text decoded from a joined run, each escape is therefore read once more
+as its two characters followed by the text after it. That text ends at the first character that
+no address, reverse-lookup name or GUID field can hold, and after 76 characters or escapes, or
+152 when a zero byte follows as in UTF-16. When its first ten, or twenty in UTF-16, hold no dot
+or colon it ends there, because only a GUID first field has neither. The rest of the indexer
+credential is searched for in the decoded bytes in one pass, and a match counts where it directly
+follows an escape whose characters begin the credential. Neither the credential's length nor text
+that repeats its characters adds more than that pass and one reading of the credential itself. The
+text is checked as it stands and is not decoded again. Reading again costs work from the shared
+ceiling. In measurement, fully
+percent-encoded prose in split base64 cost about 86 of the 1024 units per character, about 170
+when that base64 was itself inside split base64, and about 300 under three such layers. Encoded
+text made only of hex digits, dots and colons costs more. The highest figure measured with no
+credential in play that stayed under the ceiling was 913, for UTF-16 text of hex digits and
+colons under three layers. Percent-encoded UTF-32 text of digits and colons under three layers
+passes the ceiling, so the run refuses it.
+
+The reader does not decode a fifth layer, hex, compressed text, or IIS `%u` escapes. In plain
+text and in base64 that stands alone it does not read an address whose first octet has a leading
+zero. Nowhere does it read an address whose second octet has a leading zero where that octet
+decides whether the range is private, a spelling some URL parsers accept. Nowhere does it read a
+mapped address written in hex without its `ffff` group, a defanged address with bracketed dots,
+or a reverse-lookup name that is not whole: an IPv4 zone name of fewer than four labels or an
+IPv6 name of fewer than 32. In plain text an IPv4 reverse-lookup name with a further numeric
+label before it is not read; in joined base64 it refuses. The reader decodes base64 and
+percent-encoding only. It does not read HTML character references, quoted-printable, escapes
+written out as text, an IPv4 address written as one number, in hex or with fewer than four parts,
+fullwidth digits, an address with invisible characters inside it, or a host name that spells an
+address with hyphens. Hex or decimal groups and colons directly before a private address, such as
+a port or a time, can read with it as one global IPv6 address, and then the text is kept. A
+global IPv6 address glued after a `label:` is not read as one: a private-looking group in it, or
+groups that read as a mapped private address, refuse the run, and a private dotted tail is
+rewritten. A mapped or NAT64 address in hex that is followed by a colon and then a hex digit or a
+second colon is not read as an address in plain text and keeps its text; in joined base64 it
+refuses. A value that begins in the first group of a base64 run that has lost its first
+characters, so that the run starts partway through a group of four, is not read. In plain text
+that is not decoded from a joined run, a percent sign, or a percent sign and one hex digit,
+directly before a value that has a percent-encoded character hides the value. Text glued to an
+unsplit base64 run with no whitespace between is part of that run: a prefix that decodes to a
+digit immediately before an address, or to a percent sign before a value with a percent-encoded
+character, can hide the value even after realignment. Parts separated by any other character,
+including a form feed or a non-breaking space, are read only part by part. After a stray percent
+sign, a value is not found when it needs another layer of decoding there: a value percent-encoded
+twice, a second stray percent sign one layer further down, or nested base64 that has a
+percent-encoded character. A single base64-alphabet run over 2 MiB after whitespace removal is
+outside the decode limit. Redaction refuses that run. The live credential check without
+`--redact` skips decoding it and refuses only if it finds a credential or exceeds the work
+ceiling. That check matches the credential anywhere in the text it reads, so a neighbour cannot
+hide a credential from it by standing beside it. It does not read again after a stray percent
+sign. A credential split across parts, none of which holds it whole, can pass it when the part
+before decodes to text that ends in a percent sign, or in a percent sign and one hex digit, and
+the credential begins with the hex digits that complete the escape. Under `--redact` that text is
+read again and the run refuses. A credential with characters outside ASCII is not found in UTF-16
+text that is partly percent-encoded. A validation message that quotes a rejected value is read
+the same way before it is printed, as it stands and with its spaces, control and format
+characters, combining marks, private-use and unassigned characters, the braille blank and other
+characters Unicode marks as ignorable removed, and is replaced when the password or Basic token
+is found. A character above U+FFFF that one of those characters breaks in two is read whole
+again in the message and in little-endian UTF-16 text decoded from it, and not in UTF-8 or
+big-endian UTF-16 text. Half of such a character left alone is removed there too, and not in
+UTF-8 or big-endian UTF-16 text, nor where it splits an encoding inside a further layer. The
+forms known to be missed follow. The list may not be complete, and not every form in it is
+missed. The password can be missed where a half that belongs to another character stands inside
+the broken one, where two halves that meet as another character split the password elsewhere and
+it also holds a broken character, where the character is broken by another character that is
+itself broken, or where the break between the halves is percent-encoded and a break also falls
+inside a percent escape or between the escapes of one character. So can a password split by a
+blank-looking character outside those classes, a password made only of characters in those
+classes when another of them splits it, and a password after a stray percent sign. So can an
+encoding of the password that is split inside a further layer of encoding, either by one of
+those characters other than a space, tab, carriage return or line feed, or by any break inside a
+percent escape or, for a password with a character outside ASCII, between two escapes. A message
+whose text, with those characters removed, makes one base64-alphabet run over 2 MiB is replaced.
+The credential check on the intake runs on a live run only. A replay's output is not checked for
+the indexer credentials, even when the password is in the environment, so a recording that holds
+the password is written with it.
+6to4-style embedded addresses are outside redaction coverage. Read an intake before it goes
+anywhere public. Pick an `<output-root>` outside any tracked public path, and set CASA's
+`output_root` plugin option to the same directory (below), so briefs and drafts land there too.
 
 A failure names the rule that tripped. Warnings (a technique ID not in the ATT&CK table, a
 window whose span disagrees with `lookback_hours`) do not fail.
