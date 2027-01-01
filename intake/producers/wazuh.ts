@@ -44,6 +44,12 @@ const BLOB_MIN = 8;
 const BLOB_MAX = 2 * 1024 * 1024;
 // Four layers cover mixed percent and base64 wrappers while bounding recursion.
 const DECODE_DEPTH = 4;
+// How much text is read again after a "%", counted in characters and escapes. The longest value
+// is an ip6.arpa name of 72 characters. Every value but a GUID first field, which has eight, has a
+// dot or a colon in its first five, so text without one in its first ten is read no further.
+// UTF-16 text takes twice the count.
+const VALUE_UNITS = 76;
+const VALUE_HEAD_UNITS = 10;
 // 1024 units per code unit leave headroom for overlapping decoded views across the intake.
 const DECODE_WORK_PER_CHAR = 1024;
 // The 16 Mi-unit floor gives short intakes room for unusually dense encodings.
@@ -83,6 +89,7 @@ const IS_V4_PRIVATE = new RegExp(`^${V4_PRIVATE}$`);
 const V6_ADDR = String.raw`(?<![0-9a-f:])(?<plain6>${V6_PRIVATE}:(?=[0-9a-f:])[0-9a-f:]*(?:${DOTTED})?)(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f:]|\.\d)`;
 const V6_PRIVATE_ADDR = new RegExp(V6_ADDR, "i");
 const V6_GLUED = new RegExp(`(?<=[0-9a-f:])${V6_PRIVATE}:(?=[0-9a-f:])`, "i");
+const V6_PRIVATE_LAST = new RegExp(`${V6_PRIVATE}$`, "i");
 const HEX_COLONS = /[0-9a-f:]+(?:\.\d{1,3}){0,3}/gi;
 // Take a dotted tail with its prefix so a global IPv6 address can be kept whole.
 const V6_DOTTED = String.raw`(?<![0-9a-f:])(?<prefix6>[0-9a-f:]{0,38}:)(?<tail4>${DOTTED})(?!\d|\.\d|\.in-addr\.arpa)`;
@@ -90,16 +97,34 @@ const V6_DOTTED = String.raw`(?<![0-9a-f:])(?<prefix6>[0-9a-f:]{0,38}:)(?<tail4>
 const ARPA6 = /(?<ptr6>(?:[0-9a-f]\.){32})(?<arpa6>ip6\.arpa)/gi;
 // A ::ffff: (mapped) or 64:ff9b:: (NAT64) address ending in hex; the value decides which. Each open
 // stretch is capped at 39 characters, the longest IPv6 text, so a long run fails fast.
-const V6_MAPPED = String.raw`(?<![0-9a-f:])(?<mapped6>[0-9a-f:]{0,39}:(?:ffff|ff9b:[0-9a-f:]{0,39}):[0-9a-f]{1,4}:[0-9a-f]{1,4})(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f:]|\.\d)`;
+// A colon after the last group ends the address unless a hex digit or a second colon follows it.
+const V6_MAPPED = String.raw`(?<![0-9a-f:])(?<mapped6>[0-9a-f:]{0,39}:(?:ffff|ff9b:[0-9a-f:]{0,39}):[0-9a-f]{1,4}:(?:[0-9a-f]{1,4}|:))(?:%[A-Za-z0-9_~-]+)?(?![0-9a-f]|:[0-9a-f:]|\.\d)`;
 // One pass keeps numbering in text order across equivalent spellings.
 const ADDRESSES = new RegExp([V6_ADDR, V6_DOTTED, V6_MAPPED, ARPA6.source, V4_ANY].join("|"), "gi");
 // The last 32 bits of a ::ffff: or ::ffff:0: form, and of any form under 64:ff9b:, in hex or dotted.
-const V4_IN_MAPPED = /:ffff:(?:0{1,4}:)?(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f:]|\.\d)/gi;
-const V4_IN_NAT64 = /64:ff9b:[0-9a-f:]{0,39}?:(?:([0-9a-f]{1,4}):([0-9a-f]{1,4})|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f:]|\.\d)/gi;
+// A closing "::" stands for a last group of zero.
+const V4_IN_MAPPED = /:ffff:(?:0{1,4}:)?(?:([0-9a-f]{1,4}):([0-9a-f]{1,4}|:)|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f]|:[0-9a-f:]|\.\d)/gi;
+const V4_IN_NAT64 = /64:ff9b:[0-9a-f:]{0,39}?:(?:([0-9a-f]{1,4}):([0-9a-f]{1,4}|:)|(\d{1,3}(?:\.\d{1,3}){3}))(?![0-9a-f]|:[0-9a-f:]|\.\d)/gi;
 const BLOB_BLOCK = /[A-Za-z0-9+/= \t\r\n]+/g;
 const BLOB = /[A-Za-z0-9+/]+={0,2}/g;
 const BLOB_SPACE = /[ \t\r\n]+/g;
 const PERCENT_RUN = /(?:%[0-9a-f]{2})+/gi;
+const ESCAPE = /%[0-9a-f]{2}/gi;
+// What a private address, reverse name or GUID field can hold: hex digits, dots, colons, hyphens,
+// the letters of "in-addr.arpa" and "ip6.arpa", and the zero bytes of UTF-16, raw or percent-encoded.
+const valueRun = (units: number): RegExp => new RegExp(String.raw`(?:[0-9a-f.:\-inrp\0]|%(?:00|2[de]|3[0-9a]|[46][1-69e]|[57][02])){1,${units}}`, "iy");
+const VALUE_HEAD = [valueRun(VALUE_HEAD_UNITS), valueRun(2 * VALUE_HEAD_UNITS)];
+const VALUE_RUN = [valueRun(VALUE_UNITS), valueRun(2 * VALUE_UNITS)];
+const VALUE_MARK = /[.:]|%2e|%3a/i;
+// Private-looking pieces with no rule about the text beside them. A dot or colon bounds every part
+// but the last, so only the last is left open.
+const OCTET = String.raw`(?:25[0-5]|2[0-4]\d|[01]?\d?\d)`;
+const V4_PIECE = new RegExp(String.raw`(?:10\.${OCTET}|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|169\.254)\.${OCTET}\.\d`);
+const V4_ARPA_PIECE = /\d\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.in-addr\.arpa/gi;
+const V6_PIECE = new RegExp(`${V6_PRIVATE}:[0-9a-f:]`, "i");
+// The high 16 bits of a private IPv4 address as one hex group, after a mapped or NAT64 prefix.
+const V4_HIGH_GROUP = "(?:0?a[0-9a-f]{2}|ac1[0-9a-f]|c0a8|64[4-7][0-9a-f]|a9fe)";
+const MAPPED_PIECE = new RegExp(`(?::ffff:(?:0{1,4}:)?|64:ff9b:(?:[0-9a-f]{0,4}:){0,6}?)${V4_HIGH_GROUP}:[0-9a-f:]`, "i");
 const UTF16_BE = new TextDecoder("utf-16be", { ignoreBOM: true });
 const SID = /(S-1-5-21-)(\d+)-(\d+)-(\d+)(?!\d)/gi;
 const GUID_FIRST = /(?<![0-9a-z])[0-9a-f]{8}(?![0-9a-z])/gi;
@@ -585,12 +610,19 @@ function makeRedactor(aliases: [string, string][], guidPrefixes: Set<string>, ta
       return n !== null && IS_V4_PRIVATE.test(tail4) ? `${prefix6}192.0.2.${alias4(n)}` : m[0];
     }
     if (mapped6 !== undefined) {
-      const v = v6Value(mapped6);
-      if (v === null || (!isMapped(v) && !isNat64(v))) return m[0];
-      const out = aliasOf(v);
-      if (out === null) return m[0];
-      // A zone index is not part of the address, so it is not written back.
-      return `${isNat64(out) ? "64:ff9b::" : "::ffff:"}${((out >> 16n) & 0xffffn).toString(16)}:${(out & 0xffffn).toString(16)}`;
+      const text = m.input ?? m[0];
+      const at = m.index ?? 0;
+      const end = at + mapped6.length;
+      // A glued label stays as it is, and the address after it is rewritten.
+      for (const from of addressStarts(text, at, end)) {
+        const v = v6Value(text.slice(from, end));
+        if (v === null || (!isMapped(v) && !isNat64(v))) continue;
+        const out = aliasOf(v);
+        if (out === null) return m[0];
+        // A zone index is not part of the address, so it is not written back.
+        return `${text.slice(at, from)}${isNat64(out) ? "64:ff9b::" : "::ffff:"}${((out >> 16n) & 0xffffn).toString(16)}:${(out & 0xffffn).toString(16)}`;
+      }
+      return m[0];
     }
     if (ptr6 !== undefined) {
       const out = aliasOf(fromNibbles(ptr6));
@@ -629,6 +661,37 @@ function mapStrings(v: unknown, f: (s: string) => string): unknown {
   return o ? Object.fromEntries(Object.entries(o).map(([k, x]) => [k, mapStrings(x, f)])) : v;
 }
 
+/**
+ * Skips a label glued before an address, as in `src:` or `addr:`: a first group that ends a
+ * longer word, and a single leading colon. Neither can be part of the address.
+ */
+function afterLabel(s: string, at: number, end: number): number {
+  let a = at;
+  if (a > 0 && /[g-z_]/i.test(s[a - 1])) {
+    const colon = s.indexOf(":", a);
+    if (colon >= 0 && colon < end) a = colon;
+  }
+  return s[a] === ":" && s[a + 1] !== ":" ? a + 1 : a;
+}
+
+/** Reads hex-and-colon text as an IPv6 address when it is no longer than one. */
+const v6At = (s: string, from: number, end: number): bigint | null => end - from <= 45 ? v6Value(s.slice(from, end)) : null;
+
+/**
+ * Where a mapped address to rewrite can begin in hex-and-colon text: at its start, after a glued
+ * label, and, when the whole text is no address, after a first group, which is then a label as
+ * in `dc:`. Used only to rewrite, never to keep text as it is.
+ * SECURITY: a first group that ends in a private prefix is never dropped as a label.
+ */
+function addressStarts(s: string, at: number, end: number): number[] {
+  const starts = [at];
+  const labelled = afterLabel(s, at, end);
+  if (labelled !== at) starts.push(labelled);
+  const colon = s.indexOf(":", at);
+  if (colon > at && colon + 1 < end && v6At(s, at, end) === null && !V6_PRIVATE_LAST.test(s.slice(at, colon))) starts.push(colon + 1);
+  return starts;
+}
+
 /** Checks the whole IPv6 address before classifying an embedded IPv4 spelling. */
 function inGlobal(s: string, at: number, end: number): boolean {
   if (s[end] === "." && /\d/.test(s[end + 1] ?? "")) return false;
@@ -659,7 +722,7 @@ function plainLeftover(s: string, guidPrefixes: Set<string>): string | null {
   }
   for (const re of [V4_IN_MAPPED, V4_IN_NAT64]) {
     for (const m of s.matchAll(re)) {
-      const n = m[3] === undefined ? Number.parseInt(m[1], 16) * 65536 + Number.parseInt(m[2], 16) : v4Value(m[3]);
+      const n = m[3] === undefined ? Number.parseInt(m[1], 16) * 65536 + (m[2] === ":" ? 0 : Number.parseInt(m[2], 16)) : v4Value(m[3]);
       if (n !== null && IS_V4_PRIVATE.test(v4Text(n)) && !inGlobal(s, m.index, m.index + m[0].length)) return "a private IPv4 address in an IPv4-mapped or NAT64 address";
     }
   }
@@ -674,18 +737,48 @@ function plainLeftover(s: string, guidPrefixes: Set<string>): string | null {
     if (!V6_GLUED.test(run)) continue;
     const v = run.length <= 45 ? v6Value(run) : null;
     // Inside a global (2000::/3) address the group is only a group.
+    // SECURITY: only a whole run vouches. Text after a label that reads as a global address can
+    // as well be numbers before a private address, so it is never vouched for.
     if (v === null || !isGlobal(v)) return "a private IPv6 address run into the text before it";
   }
   return null;
+}
+
+/**
+ * Finds private-looking pieces wherever they sit, with no rule about the text beside them.
+ * SECURITY: joining a split base64 payload puts a neighbouring word's decoded bytes directly beside
+ * the value, and those bytes cannot be told from the value's own digits, so the boundary rules of
+ * plainLeftover do not hold in text decoded from a joined run.
+ */
+function loosePieces(guidPrefixes: Set<string>): StringCheck {
+  const guid = guidPrefixes.size ? new RegExp([...guidPrefixes].join("|"), "i") : null;
+  return (s) => {
+    if (guid?.test(s)) return "text that holds a Sysmon GUID first field";
+    if (!/[.:]/.test(s)) return null;
+    if (V4_PIECE.test(s)) return "text that looks like a private IPv4 address";
+    for (const m of s.matchAll(V4_ARPA_PIECE)) {
+      const fwd = `${m[3]}.${m[2]}.${m[1]}.0`;
+      if (v4Value(fwd) !== null && IS_V4_PRIVATE.test(fwd)) return "text that looks like a private IPv4 address in a reverse-lookup name";
+    }
+    if (MAPPED_PIECE.test(s)) return "text that looks like a private IPv4 address in an IPv4-mapped or NAT64 address";
+    if (V6_PIECE.test(s)) return "text that looks like a private IPv6 address";
+    return null;
+  };
 }
 
 // *--- Encoded Output Checks ---*
 
 type StringCheck = (s: string) => string | null;
 type Span = [start: number, end: number];
+// How a view is read. "strict": under the boundary rules of plain text. "loose": decoded from a
+// base64 run joined across whitespace, or from such text, so the loose check reads it too.
+type Reading = "strict" | "loose";
 
-/** Keeps individual runs and joined runs because an encoded block can sit inside prose. */
-function* base64Runs(s: string, changed?: Span[]): Generator<string> {
+/**
+ * Keeps individual runs and joined runs because an encoded block can sit inside prose. With
+ * `spanning`, the flag marks a joined run that crosses whitespace.
+ */
+function* base64Runs(s: string, changed: Span[] | undefined, spanning: boolean): Generator<[run: string, joined: boolean]> {
   let next = 0;
   const overlaps = (start: number, end: number): boolean => {
     if (!changed) return true;
@@ -702,10 +795,20 @@ function* base64Runs(s: string, changed?: Span[]): Generator<string> {
     const readJoined = joined.length < raw.length && overlaps(index, index + raw.length);
     for (const part of raw.matchAll(BLOB)) {
       const start = index + part.index;
-      if (part[0].length >= BLOB_MIN && overlaps(start, start + part[0].length)) yield part[0];
+      if (part[0].length >= BLOB_MIN && overlaps(start, start + part[0].length)) yield [part[0], false];
     }
-    if (readJoined) {
-      for (const [run] of joined.matchAll(BLOB)) if (run.length >= BLOB_MIN) yield run;
+    if (!readJoined) continue;
+    // Where each whitespace gap falls in the joined text; the last entry is its end.
+    const gaps: number[] = [];
+    if (spanning) {
+      let at = 0;
+      for (const piece of raw.split(BLOB_SPACE)) gaps.push((at += piece.length));
+    }
+    let gap = 0;
+    for (const run of joined.matchAll(BLOB)) {
+      if (run[0].length < BLOB_MIN) continue;
+      while (gap < gaps.length && gaps[gap] <= run.index) gap++;
+      yield [run[0], gap < gaps.length && gaps[gap] < run.index + run[0].length];
     }
   }
 }
@@ -721,6 +824,55 @@ function percentBytes(s: string): Buffer {
   }
   parts.push(Buffer.from(s.slice(last), "utf8"));
   return Buffer.concat(parts);
+}
+
+/**
+ * The bytes of text with its percent escapes decoded, and for each offset that directly follows
+ * a decoded escape, where that escape's two hex digits stand in the text.
+ */
+function decodedEscapes(s: string): { bytes: Buffer; digits: Map<number, number> } {
+  const parts: Buffer[] = [];
+  const digits = new Map<number, number>();
+  let last = 0;
+  let size = 0;
+  for (const m of s.matchAll(ESCAPE)) {
+    const plain = Buffer.from(s.slice(last, m.index), "utf8");
+    parts.push(plain, Buffer.from([Number.parseInt(m[0].slice(1), 16)]));
+    size += plain.length + 1;
+    digits.set(size, m.index + 1);
+    last = m.index + 3;
+  }
+  parts.push(Buffer.from(s.slice(last), "utf8"));
+  return { bytes: Buffer.concat(parts), digits };
+}
+
+/** The border table of a byte pattern, so a search for it reads each byte of the text once. */
+function borders(pattern: Buffer): Int32Array {
+  const table = new Int32Array(pattern.length);
+  for (let i = 1, k = 0; i < pattern.length; i++) {
+    while (k > 0 && pattern[i] !== pattern[k]) k = table[k - 1];
+    if (pattern[i] === pattern[k]) k++;
+    table[i] = k;
+  }
+  return table;
+}
+
+/** Calls `hit` with each offset where the pattern begins in the bytes, until one returns true. */
+function someMatch(bytes: Buffer, pattern: Buffer, table: Int32Array, hit: (at: number) => boolean): boolean {
+  for (let i = 0, k = 0; i < bytes.length; i++) {
+    while (k > 0 && bytes[i] !== pattern[k]) k = table[k - 1];
+    if (bytes[i] === pattern[k]) k++;
+    if (k < pattern.length) continue;
+    if (hit(i + 1 - k)) return true;
+    k = table[k - 1];
+  }
+  return false;
+}
+
+/** The text a sticky pattern matches from one position, or none. */
+function startingAt(re: RegExp, s: string, from: number): string {
+  re.lastIndex = from;
+  return re.exec(s)?.[0] ?? "";
 }
 
 /** Reads each text representation at both UTF-16 byte alignments. */
@@ -751,15 +903,44 @@ function decodingCeiling(length: number, lowerLimit?: number): number {
   return lowerLimit !== undefined && Number.isSafeInteger(lowerLimit) ? Math.min(work, lowerLimit) : work;
 }
 
-/** Shares one work ceiling across every original string and its decoded views. */
-function encodedReader(check: StringCheck, remaining: number, refuseOversized: boolean): StringCheck {
+/**
+ * Shares one work ceiling across every original string and its decoded views. With `pieces`, text
+ * decoded from a base64 run joined across whitespace, and every view decoded from that text, is
+ * also read by `pieces`, and `literals` are the exact strings `check` refuses. Without `pieces`,
+ * the reads and the work charged are unchanged.
+ */
+function encodedReader(check: StringCheck, remaining: number, refuseOversized: boolean, pieces?: StringCheck, literals: string[] = []): StringCheck {
   const workLimit = "encoded text exceeds the decoding work limit";
+  // A literal can begin at an escape's first hex digit or at its second, and as UTF-16LE at its
+  // second. What follows the escape is then the rest of the literal.
+  const isHex = (b: number): boolean => (b >= 0x30 && b <= 0x39) || ((b | 0x20) >= 0x61 && (b | 0x20) <= 0x66);
+  const tails = [...new Set(literals)].flatMap((text) => {
+    const narrow = Buffer.from(text, "utf8");
+    return ([[narrow, 2], [narrow, 1], [Buffer.from(text, "utf16le"), 1]] as const)
+      .filter(([bytes, lead]) => bytes.length > lead && bytes.subarray(0, lead).every(isHex))
+      .map(([bytes, lead]) => ({ text, lead: bytes.subarray(0, lead), rest: bytes.subarray(lead), table: borders(bytes.subarray(lead)) }));
+  });
+  /** Reads text that starts clean after a "%" as it stands. It is not decoded again. */
+  const reread = (s: string): string | null => {
+    if (!pieces) return null;
+    // SECURITY: charge for both scans before running them.
+    if ((remaining -= 2 * s.length) < 0) return workLimit;
+    const found = check(s) ?? pieces(s);
+    return found ? `${found} inside encoded text` : null;
+  };
   /** Checks the last decoded view as plain text to end the walk after four encodings. */
-  const visit = (s: string, depth: number, changed?: Span[]): string | null => {
+  const visit = (s: string, depth: number, changed?: Span[], reading: Reading = "strict"): string | null => {
+    const loose = reading !== "strict";
     // SECURITY: charge for each view before scanning it to bound aggregate work.
     if ((remaining -= s.length) < 0) return workLimit;
     const found = check(s);
     if (found) return depth === 0 ? found : `${found} inside encoded text`;
+    if (loose && pieces) {
+      // SECURITY: the second scan of a loose view is charged like the first.
+      if ((remaining -= s.length) < 0) return workLimit;
+      const piece = pieces(s);
+      if (piece) return `${piece} inside encoded text`;
+    }
     if (depth === DECODE_DEPTH) return null;
 
     if (/%[0-9a-f]{2}/i.test(s)) {
@@ -773,7 +954,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
         removed += run.length - plain.length;
         return plain;
       });
-      const problem = visit(decoded, depth + 1, spans);
+      const problem = visit(decoded, depth + 1, spans, reading);
       if (problem) return problem;
 
       // SECURITY: read the percent-decoded bytes as UTF-16 too, so wide text cannot pass as bytes.
@@ -786,15 +967,57 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
           continue;
         }
         if (!view) continue;
-        const wide = visit(view, depth + 1);
+        const wide = visit(view, depth + 1, undefined, reading);
         if (wide) return wide;
+      }
+
+      if (loose) {
+        // SECURITY: a neighbour's bytes can end in "%" or "%" and a hex digit, which turns the
+        // first characters of a value into an escape. Read each escape once more as its two
+        // characters followed by the text after it. Only the start of that text differs from
+        // what the views above show: as bytes, and as UTF-16LE from the second character when
+        // a zero byte follows it. Every other UTF-16 pairing is already in those views. So a
+        // new hit starts at one of the two characters, and the text read ends at the first
+        // character no address, name or GUID field can hold. A literal has any characters and
+        // any length, so the rest of it is searched for in the decoded bytes, and a match
+        // counts where it directly follows an escape whose digits begin the literal.
+        if (tails.length && s.includes("%")) {
+          const { bytes, digits } = decodedEscapes(s);
+          for (const tail of digits.size ? tails : []) {
+            // SECURITY: the search reads each byte once whatever the literal repeats, and that work is charged.
+            if ((remaining -= bytes.length) < 0) return workLimit;
+            const begins = (at: number): boolean => {
+              const from = digits.get(at);
+              return from !== undefined && tail.lead.every((b, i) => s.charCodeAt(from + 2 - tail.lead.length + i) === b);
+            };
+            const found = someMatch(bytes, tail.rest, tail.table, begins) ? check(tail.text) : null;
+            if (found) return `${found} inside encoded text`;
+          }
+        }
+        for (const escape of s.matchAll(ESCAPE)) {
+          const from = escape.index + 1;
+          // SECURITY: both matches below stop after a fixed count, and the text kept is charged.
+          if ((remaining -= 8) < 0) return workLimit;
+          const zero = s.charCodeAt(from + 2) === 0 || s.startsWith("%00", from + 2);
+          const head = startingAt(VALUE_HEAD[zero ? 1 : 0], s, from);
+          if (head.length < 6) continue;
+          const raw = VALUE_MARK.test(head) ? startingAt(VALUE_RUN[zero ? 1 : 0], s, from) : head;
+          if ((remaining -= raw.length) < 0) return workLimit;
+          const kept = percentBytes(raw);
+          const wide = zero ? kept.subarray(1, kept.length - ((kept.length - 1) & 1)).toString("utf16le") : "";
+          const again = reread(kept.toString("utf8")) ?? (wide ? reread(wide) : null);
+          if (again) return again;
+        }
       }
     }
 
-    const seen = new Set<string>();
-    for (const run of base64Runs(s, changed)) {
-      if (seen.has(run)) continue;
-      seen.add(run);
+    // A run read under the boundary rules is read again when it comes back joined across whitespace.
+    const seen = new Map<string, boolean>();
+    for (const [run, joined] of base64Runs(s, changed, pieces !== undefined)) {
+      const next: Reading = loose ? reading : joined ? "loose" : "strict";
+      const before = seen.get(run);
+      if (before === true || (before === false && next === "strict")) continue;
+      seen.set(run, next !== "strict");
       // SECURITY: cap decode allocation. Only redaction and diagnostic scrubbing require coverage of every run.
       if (run.length > BLOB_MAX) {
         if (refuseOversized) return "a base64 run exceeds the size limit";
@@ -807,7 +1030,7 @@ function encodedReader(check: StringCheck, remaining: number, refuseOversized: b
         const bytes = Buffer.from(run.slice(offset), "base64");
         for (const decoded of decodings(bytes)) {
           if (!decoded) continue;
-          const problem = visit(decoded, depth + 1);
+          const problem = visit(decoded, depth + 1, undefined, next);
           if (problem) return problem;
         }
       }
@@ -881,7 +1104,7 @@ function prepareIntake(doc: Obj, aliases: [string, string][] | null, spellings: 
   const ceiling = decodingCeiling(textLength(out), workLimit);
   // SECURITY: encoded private values need a refusal because the rewriter only changes plain text.
   const check = (s: string): string | null => checkCredential(s, spellings) ?? (redacted ? plainLeftover(s, redacted.prefixes) : null);
-  const bad = findString(out, "", encodedReader(check, ceiling, redacted !== null));
+  const bad = findString(out, "", encodedReader(check, ceiling, redacted !== null, redacted ? loosePieces(redacted.prefixes) : undefined, spellings));
   if (bad) {
     const at = redacted && !bad.why.startsWith(CREDENTIAL_FOUND) ? `redaction refused at ${bad.path}: ` : "";
     throw new RunError(`${at}${bad.why}; nothing written`);
@@ -1199,6 +1422,7 @@ async function liveRun(o: Options, deps: Deps, live: Live): Promise<Obj> {
 const CREDENTIAL_FOUND = "the intake holds the indexer credentials";
 
 const credentialSpellings = (secrets: string[]): string[] => secrets.flatMap((x) => [x, JSON.stringify(x).slice(1, -1)]);
+const JSON_ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" };
 const checkCredential = (s: string, spellings: string[]): string | null => spellings.some((x) => s.includes(x)) ? CREDENTIAL_FOUND : null;
 
 /** Builds and checks the complete artifact before the caller writes it. */
@@ -1236,11 +1460,41 @@ export async function main(argv: string[], deps: Deps): Promise<number> {
     }
     const spellings = credentialSpellings(secrets);
     const scrubbed = spellings.reduce((acc, s) => acc.split(s).join("[redacted]"), m);
-    const check = (s: string): string | null => checkCredential(s, spellings);
-    const safe = (message: string): boolean => !encodedReader(check, decodingCeiling(message.length), true)(message);
+    // SECURITY: a credential split by characters that are not printed is still the credential, so
+    // those characters are removed from the message before it is decoded, to mend a split
+    // encoding, and from each decoded view, to mend a split the encoding carried. A spelling
+    // counts with them removed too. This fails closed: when the password itself holds one, a
+    // message that holds its other characters in a row is replaced as well.
+    // A break inside a character above U+FFFF leaves its two halves apart, so the halves are
+    // joined again before a half left alone is removed, and a joined character that is itself
+    // not printed is removed after that. The reading that keeps such a joined character, and
+    // where the text holds a lone half the reading with every lone half removed first, are
+    // kept beside it, because each finds a split the other two miss.
+    const unprinted = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Z}\p{M}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+    const squeezes = (s: string): string[] => {
+      const kept = s.replace(unprinted, "");
+      // Text with no half in it at all, paired or alone, has one reading.
+      if (!/[\ud800-\udfff]/.test(kept)) return [kept];
+      const whole = kept.replace(/\p{Cs}/gu, "");
+      const joined = whole.replace(unprinted, "");
+      const bare = /\p{Cs}/u.test(s) ? s.replace(/\p{Cs}/gu, "").replace(unprinted, "") : joined;
+      return [...new Set([joined, whole, bare])];
+    };
+    const squeezed = [...spellings, ...spellings.flatMap(squeezes).filter((x) => x.length)];
+    const check = (s: string): string | null => [s, ...squeezes(s)].reduce<string | null>((hit, view) => hit ?? checkCredential(view, squeezed), null);
+    const found = (text: string): boolean => encodedReader(check, decodingCeiling(text.length), true)(text) !== null;
+    // SECURITY: a diagnostic quotes a value as JSON, where a line break or tab is a backslash and a
+    // letter and a backslash is two, or prints it raw. So the message is read as it stands and
+    // with that quoting undone, each with its unprinted characters kept, so split base64 is
+    // joined, and removed, so a credential or an encoding split by one is whole.
+    const safe = (message: string): boolean => {
+      const unquoted = message.replace(/\\(u[0-9a-f]{4}|[^])/gi, (_pair, c: string) => c.length === 5 ? String.fromCharCode(Number.parseInt(c.slice(1), 16)) : JSON_ESCAPES[c] ?? c);
+      return ![message, unquoted].some((text) => found(text) || squeezes(text).some(found));
+    };
     const fallback = "wazuh: [redacted]\n";
     if (safe(scrubbed)) deps.stderr(scrubbed);
-    else if (safe(fallback)) deps.stderr(fallback);
+    // The replacement is a constant, so it is held back only when it holds a spelling as it is.
+    else if (!checkCredential(fallback, spellings)) deps.stderr(fallback);
   };
   // SECURITY: registered before parseArgs, so no argument-parsing message can carry the environment password.
   const pass = deps.env.WAZUH_INDEXER_PASS;

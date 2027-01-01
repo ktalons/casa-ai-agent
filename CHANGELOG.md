@@ -34,6 +34,32 @@ Tags on GitHub: `v5.2.0`, `v5.1.0`, `v5.0.1`, `v5.0.0`, `v4.0.0-pai-legacy`.
   ground truth now fails with its reason before grading.
 - A rubric merge run without `--out` writes the merged grade beside the rubric, so a run that
   graded into an output root keeps one results folder.
+- `--redact` refuses a private value in base64 that is split by whitespace when a word, a number
+  or a second run sits beside it. Joining the parts puts the neighbour's decoded bytes directly
+  beside the value, and a digit, a letter or a percent sign there hid it from the final check.
+  Text decoded from a joined run is now read with no boundary rules, so split base64 whose public
+  values hold a private-looking piece, such as an address whose first octet ends in `10`, is
+  refused too. The runbook lists the forms and the limits.
+- `--redact` rewrites an IPv4-mapped address or a NAT64 address under `64:ff9b::/96` written
+  in hex when a colon follows it, as in a log line that ends the address with `: `. Before, that
+  colon left the address unread. It also reads a closing `::` in such an address as a last group
+  of zero. A NAT64 address under another prefix written in hex refuses the run there.
+- `--redact` rewrites such an address in hex when it stands directly after a label such as
+  `via:` or `src:`, and keeps the label; before, the run refused, or wrote the text unchanged
+  when a colon followed it. Where the label or a number before the address reads as groups of
+  it, as in `dc:` or a port, the run still refuses. A global IPv6 address glued after a label is
+  still not read as one, as the runbook states.
+- A validation message no longer prints base64 of the indexer password or Basic token when the
+  quoted value splits it with a line break or tab, and no longer prints a password that holds a
+  backslash when the break falls directly after that backslash. The same holds for a value the
+  validator prints as it stands, such as an unexpected key, and for a password that holds at
+  least one visible character, or an encoding of it, split by a space, a control or format
+  character, a combining mark or another character that Unicode marks as ignorable. A character
+  above U+FFFF in the password that such a split breaks in two is read whole in the message and
+  in little-endian UTF-16 text. The message is replaced as it is for other spellings. The check
+  fails closed: when the password itself holds a space or another of the removed characters, a
+  message that holds its other characters in a row is replaced too. The runbook lists the
+  forms known to be missed.
 - `--redact` and the live credential check now read a base64 run that starts exactly where a
   percent-encoded span ends. Before, a doubly encoded character directly before the run hid it.
 - The Wazuh producer checks percent-encoding and short, wrapped, and nested base64 for
