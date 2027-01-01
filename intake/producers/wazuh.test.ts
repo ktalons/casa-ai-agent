@@ -1429,7 +1429,7 @@ describe("redaction depth", () => {
     ["an IPv6 prefix with encoded colons", IPV6, `tool ${wrap(base64("fd00%3a%3a"), 6)}`],
     ["a value whose first character joins the neighbour's escape", IPV4, `${base64("~%a")} ${wrap(base64("10%2e0.0.1"), 6)}`],
     ["UTF-16 with only its zero bytes encoded", IPV4, `${base64("~%a")} ${wrap(base64(Array.from("10.0.0.1", (c) => `${c}%00`).join("")), 7)}`],
-    ["base64 with an encoded pad", IPV6, `tool ${wrap(base64(`${base64("kfd00::1").replace("=", "%3D")}`), 6)}`],
+    ["base64 with an encoded pad", IPV6, `tool ${wrap(base64(`${base64("kfd00::1").replaceAll("=", "%3D")}`), 6)}`],
     ["a UTF-16 nibble name with its zero bytes encoded", IPV6, `${base64("~%a")} ${wrap(base64(Array.from(nibbleName((0xfd12n << 112n) | 5n), (c) => `${c}%00`).join("")), 60)}`],
     ["a nibble name with encoded dots", IPV6, `${base64("~%a")} ${wrap(base64(nibbleName((0xfd12n << 112n) | 5n).replaceAll(".", "%2e")), 60)}`],
     ["a learned GUID field with an encoded digit", GUID_KIND, `tool ${wrap(base64("78%39abcde-0001"), 6)}`],
